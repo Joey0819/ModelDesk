@@ -39,13 +39,8 @@
 .project-view-tabs .new-review-link { margin-left: auto; display: flex; gap: 5px; align-items: center; font-size: 10px; color: #8695af; }
 .review-scope-panel, .review-engine-panel { border: 1px solid #e1e6ef; background: #fff; padding: 22px; border-radius: 9px; margin-bottom: 20px; }
 .review-scope-panel > header, .review-engine-panel > header { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 18px; }
-.section-step { width: 22px; height: 22px; background: #f0f3fb; color: #8596c1; border-radius: 6px; display: grid; place-items: center; font-size: 10px; margin-top: 1px; flex-shrink: 0; }
 .review-scope-panel h3, .review-engine-panel h3 { font-size: 13px; font-weight: 550; margin: 0 0 4px; }
 .review-scope-panel header p, .review-engine-panel header p { margin: 0; font-size: 10px; color: #9da7b7; }
-.scope-options { display: flex; flex-wrap: wrap; gap: 6px; }
-.scope-options button { border: 1px solid #e1e6ef; border-radius: 5px; background: #fff; color: #8695ab; padding: 7px 11px; font-size: 10px; }
-.scope-options button.selected { background: #eff2fc; color: #4658c8; border-color: #c5ceee; }
-.scope-options button:disabled { opacity: .4; }
 .scope-description { font-size: 10px; color: #95a1b4; margin: 12px 0 19px; }
 .base-ref-input { display: flex; align-items: center; gap: 14px; font-size: 10px; color: #92a0b4; margin-bottom: 20px; }
 .base-ref-input input, .project-add-modal input, .review-prompt-label textarea { border: 1px solid #dfe5ef; border-radius: 6px; background: #fff; color: #65758b; padding: 9px 11px; font-size: 12px; outline: 0; }
@@ -109,12 +104,6 @@
 .review-model-chooser label.selected { border-color: #ccd5ed; background: #f6f8ff; color: #647ab2; }
 .review-model-chooser input { accent-color: #4658c8; width: 11px; height: 11px; margin: 0; }
 .review-model-chooser small { font-size: 8px; color: #abb5c4; }
-.review-model-chooser .primary-review-models { max-height: none; }
-.more-review-models { margin-top: 10px; }
-.more-review-models > summary { cursor: pointer; font-size: 9px; color: #a2aec0; }
-.more-review-models summary > span { margin-left: 8px; color: #b6bfce; }
-.review-model-filter { border: 1px solid #e2e8f1; border-radius: 5px; padding: 6px 9px; background: #fafbfd; color: #8b9eb8; font-size: 10px; width: 100%; margin-top: 10px; outline: none; }
-.additional-review-models { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; max-height: 150px; overflow-y: auto; }
 .review-options-row { display: flex; gap: 15px; align-items: center; margin: 15px 0 20px; }
 .review-selection-warning { font-size: 10px; color: #aa926c; }
 .review-prompt-label { display: block; }
@@ -168,10 +157,11 @@
 .unconfirmed-reviews .markdown { font-size: 11px; color: #a2a090; }
 .review-history-empty { text-align: center; color: #acb8ca; padding: 65px 20px; }
 .review-history-empty p { font-size: 11px; margin-top: 17px; }
-.project-modal-backdrop { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; background: #27344445; padding: 20px; }
-.project-add-modal { background: #fff; border: 1px solid #e1e6ef; border-radius: 12px; width: 540px; max-width: 100%; padding: 25px; box-shadow: 0 15px 70px #182a5428; }
+.project-add-modal { background: #fff; color: var(--ink, #1f2d3d); border: 1px solid #e1e6ef; border-radius: 12px; width: min(540px, calc(100vw - 32px)); max-width: 100%; margin: auto; padding: 25px; box-shadow: 0 15px 70px #182a5428; max-height: calc(100dvh - 40px); overflow-y: auto; }
+.project-add-modal:modal { overscroll-behavior: contain; }
+.project-add-modal::backdrop { background: #14203166; overflow: hidden; overscroll-behavior: contain; }
 .project-add-modal > header { display: flex; align-items: start; gap: 20px; justify-content: space-between; margin-bottom: 23px; }
-.project-add-modal h2 { font-size: 17px; font-weight: 550; margin: 0 0 5px; }
+.project-add-modal :is(h1, h2) { font-size: 20px; font-weight: 550; margin: 0 0 5px; color: var(--ink, #1f2d3d); }
 .project-add-modal header p { font-size: 11px; color: #97a4b8; margin: 0; }
 .project-add-modal form > label { display: block; margin-bottom: 17px; }
 .project-add-modal label > span { font-size: 11px; color: #8b9ab0; display: block; margin-bottom: 8px; }
@@ -183,7 +173,7 @@
 .project-add-modal footer { display: flex; justify-content: flex-end; gap: 9px; }
 @media (max-width: 1200px) { .project-list { width: 170px; } .project-content { padding-left: 22px; padding-right: 22px; } .review-engine-options { grid-template-columns: repeat(2, minmax(0, 1fr)); } .project-heading { align-items: start; } .repository-state { flex-wrap: wrap; max-width: 160px; justify-content: end; } }
 @media (max-width: 1000px) { .project-layout { flex-direction: column; } .project-list { width: auto; border-right: 0; border-bottom: 1px solid #e3e7ef; padding: 8px 18px; display: flex; align-items: center; gap: 8px; overflow-x: auto; flex-shrink: 0; } .project-list-heading, .project-list-empty, .project-list-add { display: none; } .project-list-item { width: auto; min-width: 140px; margin: 0; padding: 8px; } .project-list-item small, .project-list-item em { display: none; } .project-list-item strong { font-size: 11px; white-space: nowrap; } .project-content { padding-top: 22px; } }
-@media (max-width: 520px) { .project-content { padding: 20px 17px 30px; } .project-heading { flex-direction: column; gap: 10px; } .repository-state { max-width: none; } .project-heading h2 { font-size: 17px; } .review-scope-panel, .review-engine-panel, .snapshot-manifest { padding: 16px; } .scope-options button { padding: 6px 9px; font-size: 9px; } .scope-preview-action { align-items: start; } .scope-preview-action > span { max-width: 110px; } .snapshot-manifest > header { flex-wrap: wrap; } .coverage-summary { gap: 10px; font-size: 9px; } .code-excerpt-label { flex-wrap: wrap; gap: 4px; } .review-submit-bar { align-items: start; } .review-submit-bar > div { max-width: 170px; } .review-model-chooser label { padding: 5px; font-size: 9px; } .selected-review > header { align-items: start; flex-direction: column; } .review-result-tabs { gap: 16px; } .review-result-tabs button { font-size: 10px; } .code-finding { padding: 16px; } .finding-location { flex-wrap: wrap; } .finding-location > span { margin-left: 0; } .project-add-modal { padding: 20px; } .project-path-input { flex-direction: column; } .project-path-input button { height: 31px; justify-content: center; } .unconfirmed-reviews summary span { display: block; margin-left: 0; margin-top: 3px; } }
+@media (max-width: 520px) { .project-content { padding: 20px 17px 30px; } .project-heading { flex-direction: column; gap: 10px; } .repository-state { max-width: none; } .project-heading h2 { font-size: 17px; } .review-scope-panel, .review-engine-panel, .snapshot-manifest { padding: 16px; } .scope-preview-action { align-items: start; } .scope-preview-action > span { max-width: 110px; } .snapshot-manifest > header { flex-wrap: wrap; } .coverage-summary { gap: 10px; font-size: 9px; } .code-excerpt-label { flex-wrap: wrap; gap: 4px; } .review-submit-bar { align-items: start; } .review-submit-bar > div { max-width: 170px; } .review-model-chooser label { padding: 5px; font-size: 9px; } .selected-review > header { align-items: start; flex-direction: column; } .review-result-tabs { gap: 16px; } .review-result-tabs button { font-size: 10px; } .code-finding { padding: 16px; } .finding-location { flex-wrap: wrap; } .finding-location > span { margin-left: 0; } .project-add-modal { padding: 20px; } .project-path-input { flex-direction: column; } .project-path-input button { height: 31px; justify-content: center; } .unconfirmed-reviews summary span { display: block; margin-left: 0; margin-top: 3px; } }
 
 /* The project list stays readable while the selected project owns the work area. */
 .project-list { width: 280px; padding: 20px 16px; }
@@ -252,7 +242,7 @@
 .review-engine-options strong { font-size: 13px; }
 .review-engine-options span { font-size: 11px; line-height: 1.7; }
 .review-model-chooser > strong, .review-model-chooser label { font-size: 12px; }
-.review-model-chooser small, .more-review-models > summary, .review-model-filter { font-size: 11px; }
+.review-model-chooser small { font-size: 11px; }
 .review-model-chooser input { width: 13px; height: 13px; }
 .review-prompt-label > span { font-size: 13px; color: #6c809c; margin-bottom: 9px; }
 .review-prompt-label textarea { font-size: 13px; color: #4d637f; line-height: 1.8; min-height: 78px; }
@@ -285,8 +275,6 @@
 .project-start-steps { display: flex; gap: 20px; list-style: none; padding: 0; margin: 0 0 30px; }
 .project-start-steps li { display: flex; align-items: center; gap: 8px; color: #6980a1; font-size: 13px; }
 .project-start-steps li > span { display: grid; place-items: center; width: 22px; height: 22px; border: 1px solid #cfddf0; border-radius: 50%; font-size: 11px; }
-.project-add-modal { max-height: calc(100dvh - 40px); overflow-y: auto; }
-.project-add-modal h2 { font-size: 20px; }
 .project-add-modal header p, .project-add-modal label > span, .directory-picker-note { font-size: 13px; color: #71839c; line-height: 1.8; }
 .project-add-modal input { font-size: 14px; }
 .project-workspace button:focus-visible, .project-workspace summary:focus-visible, .project-workspace input:focus-visible, .project-workspace select:focus-visible { outline: 2px solid #496fce; outline-offset: 3px; }
@@ -334,9 +322,11 @@
 .modeldesk[data-theme=dark] .project-workspace .project-empty-snapshot { background: #3a3225; border-color: #5c4d34; }
 .modeldesk[data-theme=dark] .project-workspace .project-empty-snapshot :is(strong,p) { color: #d8c6a3; }
 .modeldesk[data-theme=dark] .project-workspace .repository-state code { background: #2a374b; color: #c0cfe4; border: 1px solid #3a4a63; }
-.modeldesk[data-theme=dark] .project-workspace :is(.project-list, .project-view-tabs, .scope-preview-action, .review-submit-bar, .review-result-tabs, .project-review-list > button, .snapshot-file, .manifest-exclusions, .file-selector, .file-selector > header, .code-finding, .code-finding footer, .finding-evidence, .review-engine-options button:not(.selected), .scope-options button:not(.selected), .review-model-chooser label, .project-list-add, .project-start-steps li > span) { border-color: #354258; }
+.modeldesk[data-theme=dark] .project-workspace :is(.project-list, .project-view-tabs, .scope-preview-action, .review-submit-bar, .review-result-tabs, .project-review-list > button, .snapshot-file, .manifest-exclusions, .file-selector, .file-selector > header, .code-finding, .code-finding footer, .finding-evidence, .review-engine-options button:not(.selected), .review-model-chooser label, .project-list-add, .project-start-steps li > span) { border-color: #354258; }
 .modeldesk[data-theme=dark] .project-workspace .project-progress-steps li + li::before { background: #3b4d68; }
-.modeldesk[data-theme=dark] .project-workspace :is(.code-finding, .review-engine-options button:not(.selected), .scope-options button:not(.selected), .file-selector > header) { background: #232e3d; }
+.modeldesk[data-theme=dark] .project-workspace :is(.code-finding, .review-engine-options button:not(.selected), .file-selector > header) { background: #232e3d; }
+.modeldesk[data-theme=dark] .project-add-modal { color: #dbe4f1; }
+.modeldesk[data-theme=dark] .project-add-modal :is(h1, h2) { color: #dbe4f1; }
 .modeldesk[data-theme=dark] .project-workspace :is(.finding-evidence, .file-selector label:hover) { background: #1d2736; }
 .modeldesk[data-theme=dark] .project-workspace .unconfirmed-reviews { background: #2d2922; border-color: #534835; }
 .modeldesk[data-theme=dark] .project-workspace .unconfirmed-reviews > section { border-color: #4a402f; }

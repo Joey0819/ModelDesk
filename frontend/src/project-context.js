@@ -7,7 +7,7 @@ export function useProjects() {
   return value;
 }
 
-export const projectScopeKey = (projectId) => projectId || 'unassigned';
+const projectScopeKey = (projectId) => projectId || 'unassigned';
 export const projectSessionKey = (projectId, mode) => `${projectScopeKey(projectId)}::${mode}`;
 export const projectDraftKey = (projectId, conversationId = 'new') => `${projectScopeKey(projectId)}::${conversationId}`;
 

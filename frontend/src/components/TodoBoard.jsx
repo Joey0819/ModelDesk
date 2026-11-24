@@ -87,9 +87,10 @@ function TodoCard({ task, project, room, busy, onEdit, onDragStart, onDragEnd, o
   const executionStatus = platform ? sourceStatus(task) : null;
   const pendingOutsideLane = sourceInProgress(task) && !['todo', 'doing'].includes(executionStatus);
   const label = sourceLabel(task);
+  const platformLabel = platform ? TODO_SOURCES[platform] : null;
   const manualPlacement = platform && task.status_mode === 'manual';
   const groupTitle = room?.title || (task.room_id ? '未知群聊' : null);
-  const displayedTags = task.tags?.filter((tag) => tag !== label) || [];
+  const displayedTags = task.tags?.filter((tag) => tag !== label && tag !== platformLabel) || [];
   const preview = cardPreview(task);
 
   return (
@@ -144,19 +145,16 @@ function TodoCard({ task, project, room, busy, onEdit, onDragStart, onDragEnd, o
         </div>
       )}
       <div className="todo-card-actions" onClick={(event) => event.stopPropagation()}>
-        {!task.archived && <label className="todo-card-status-label">
-          看板
-          <select
-            className="todo-card-status"
-            data-status-control=""
-            aria-label={`看板状态：${task.title}`}
-            value={task.status}
-            aria-disabled={busy}
-            onChange={(event) => { if (!busy) onMove(task, event.target.value); }}
-          >
-            {COLUMNS.map((column) => <option key={column.id} value={column.id}>{column.label}</option>)}
-          </select>
-        </label>}
+        {!task.archived && <select
+          className="todo-card-status"
+          data-status-control=""
+          aria-label={`看板状态：${task.title}`}
+          value={task.status}
+          aria-disabled={busy}
+          onChange={(event) => { if (!busy) onMove(task, event.target.value); }}
+        >
+          {COLUMNS.map((column) => <option key={column.id} value={column.id}>{column.label}</option>)}
+        </select>}
         {onOpenResult && todoResultRef(task) && <button type="button" className="todo-card-action" onClick={() => onOpenResult(task)}>
           {executionStatus === 'blocked' ? '查看记录' : '查看成果'}
         </button>}

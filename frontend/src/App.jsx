@@ -687,32 +687,48 @@ function ModelDeskWorkspace() {
         </div>
       </div>
       <WorkspaceNavigation workspace={workspace} platformSection={platformSection} mode={mode} activeJobs={activeJobs} onAgents={() => openAgentSettings()} onGroups={openGroups} onMissions={openMissions} onTodo={openTodo} onMode={selectMode} onPlatform={openPlatform} onNewConversation={openNewConversation} onProjects={openProjectMaterials} />
-      {visibleProjectRooms.length > 0 && (
-        <section className="sidebar-project-rooms" aria-label="当前项目群聊">
-          <div className="sidebar-rooms-heading">
-            <span>当前项目群聊 ({visibleProjectRooms.length})</span>
-            <button type="button" className="sidebar-rooms-all" onClick={openGroups}>全部</button>
-          </div>
-          <div className="sidebar-rooms-list">
-            {visibleProjectRooms.map((room) => {
-              const isCurrent = groupsView && activeGroupRoomId === room.id;
-              return (
-                <button
-                  key={room.id}
-                  type="button"
-                  className={`sidebar-room-item${isCurrent ? ' selected' : ''}`}
-                  aria-current={isCurrent ? 'page' : undefined}
-                  title={room.title}
-                  onClick={() => { openGroupRoom(room.project_id, room.id); closeNavigation(); }}
-                >
-                  <Icon name="group" size={13} />
-                  <span>{room.title}</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
+      {visibleProjectRooms.length > 0 && (() => {
+        const roomTitleCounts = new Map();
+        for (const item of visibleProjectRooms) {
+          const key = (item.title || '').trim();
+          roomTitleCounts.set(key, (roomTitleCounts.get(key) || 0) + 1);
+        }
+        const roomTitleOrdinal = new Map();
+        return (
+          <section className="sidebar-project-rooms" aria-label="当前项目群聊">
+            <div className="sidebar-rooms-heading">
+              <span>当前项目群聊 ({visibleProjectRooms.length})</span>
+              <button type="button" className="sidebar-rooms-all" onClick={openGroups}>全部</button>
+            </div>
+            <div className="sidebar-rooms-list">
+              {visibleProjectRooms.map((room) => {
+                const isCurrent = groupsView && activeGroupRoomId === room.id;
+                const key = (room.title || '').trim();
+                const duplicate = (roomTitleCounts.get(key) || 0) > 1;
+                const ordinal = duplicate ? (roomTitleOrdinal.get(key) || 0) + 1 : 0;
+                if (duplicate) roomTitleOrdinal.set(key, ordinal);
+                const disambiguator = duplicate
+                  ? `#${ordinal}${room.members?.length ? ` · ${room.members.length}人` : ''}`
+                  : '';
+                return (
+                  <button
+                    key={room.id}
+                    type="button"
+                    className={`sidebar-room-item${isCurrent ? ' selected' : ''}`}
+                    aria-current={isCurrent ? 'page' : undefined}
+                    title={duplicate ? `${room.title} (${disambiguator})` : room.title}
+                    onClick={() => { openGroupRoom(room.project_id, room.id); closeNavigation(); }}
+                  >
+                    <Icon name="group" size={13} />
+                    <span>{room.title}</span>
+                    {duplicate && <small className="sidebar-room-disambiguator">{disambiguator}</small>}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        );
+      })()}
       <div className="history-heading">
         <span>最近会话 ({history.length})</span>
         <select className="history-kind" aria-label="筛选会话类型" value={historyFilter} onChange={(event) => setHistoryFilter(event.target.value)}>

@@ -213,7 +213,7 @@ export function GroupLiveActivityBar({ activeJob, museTasks = [], agentTasks = [
   </div>;
 }
 
-export function TaskPrompt({ text = '', hasResult = false }) {
+function TaskPrompt({ text = '', hasResult = false }) {
   const previewLength = hasResult ? 72 : 160;
   if (text.length <= (hasResult ? 120 : 360)) return <Markdown>{text}</Markdown>;
   return <details className="group-original-prompt"><summary><strong>任务要求</strong><span>{text.replace(/\s+/g, ' ').slice(0, previewLength)}…</span><small>展开完整要求 · {text.length} 字符</small></summary><Markdown>{text}</Markdown></details>;

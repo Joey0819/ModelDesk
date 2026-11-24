@@ -95,9 +95,14 @@ export default function FleetNodes() {
     if (REMOTE_CLIENT) return () => { alive.current = false; };
     reload();
     const poll = setInterval(() => { reload(); setNowMs(Date.now()); }, POLL_MS);
-    const tick = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => { alive.current = false; clearInterval(poll); clearInterval(tick); };
+    return () => { alive.current = false; clearInterval(poll); };
   }, [reload]);
+
+  useEffect(() => {
+    if (REMOTE_CLIENT || nodes.length === 0) return undefined;
+    const tick = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, [nodes.length]);
 
   const perform = async (action) => {
     if (busy) return;

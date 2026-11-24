@@ -1,15 +1,15 @@
-export const ATTACHMENT_LIMITS = { file: 20000000, batch: 100000000, batchCount: 100, count: 30, image: 10000000, imageCount: 8, imageTotal: 40000000 };
+const ATTACHMENT_LIMITS = { file: 20000000, batch: 100000000, batchCount: 100, count: 30, image: 10000000, imageCount: 8, imageTotal: 40000000 };
 const privateName = /(^|\/)(?:\.env(?:\..*)?|id_rsa|id_ed25519|credentials(?:\.[^/]*)?|tokens?(?:\.[^/]*)?|\.DS_Store|\.git|node_modules|__pycache__|\.venv|venv|\.cache|dist|build)(\/|$)/i;
 
 export function readableSize(size = 0) {
   return size >= 1000000 ? `${(size / 1000000).toFixed(1)} MB` : `${Math.max(1, Math.ceil(size / 1000))} KB`;
 }
 
-export function relativeFilePath(file) {
+function relativeFilePath(file) {
   return String(file.relative_path || file.webkitRelativePath || file.name || '').replace(/\\/g, '/');
 }
 
-export function fileExclusion(file) {
+function fileExclusion(file) {
   const path = relativeFilePath(file);
   if (!path || path.startsWith('/') || path.split('/').includes('..')) return '文件路径不安全';
   if (privateName.test(path)) return '敏感文件或缓存目录，未读取和上传';

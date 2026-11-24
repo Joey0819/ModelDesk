@@ -163,6 +163,26 @@ class ProjectTests(unittest.TestCase):
         self.assertFalse(removed["files_deleted"])
         self.assertTrue((self.root / "large.py").exists())
 
+    def test_non_git_detail_and_snapshot_exclude_tool_caches(self):
+        (self.root / "src.py").write_text("x = 1\n")
+        for rel in [
+            ".ruff_cache/0.1/abc",
+            ".pytest_cache/v/cache/lastfailed",
+            ".mypy_cache/3.12/mod.meta.json",
+            ".next/server/app.js",
+            ".turbo/daemon.log",
+            "coverage/index.html",
+            "pkg.egg-info/PKG-INFO",
+        ]:
+            target = self.root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("cached")
+        detail = self.store.detail(self.project["id"])
+        self.assertEqual([item["path"] for item in detail["files"]], ["src.py"])
+        snapshot = self.store.build_snapshot(self.project["id"], SnapshotRequest(scope="selected", files=["src.py", ".ruff_cache/0.1/abc", "pkg.egg-info/PKG-INFO"]))
+        self.assertEqual([item["path"] for item in snapshot["files"]], ["src.py"])
+        self.assertEqual([item["path"] for item in snapshot["omitted"]], [".ruff_cache/0.1/abc", "pkg.egg-info/PKG-INFO"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ SCOPES = Literal["working", "staged", "last_commit", "branch", "selected"]
 MAX_FILES = 20
 MAX_CONTEXT = 60000
 MAX_FILE_BYTES = 512000
-EXCLUDED = {".git", ".private", "node_modules", "__pycache__", ".cache", ".venv", "venv", "dist", "build", "target", ".idea", ".DS_Store", ".npmrc", ".pypirc", ".netrc", ".ssh", ".aws", ".azure", ".gcloud"}
+EXCLUDED = {".git", ".private", "node_modules", "__pycache__", ".cache", ".ruff_cache", ".pytest_cache", ".mypy_cache", ".venv", "venv", "dist", "build", "target", ".next", ".turbo", "coverage", ".idea", ".DS_Store", ".npmrc", ".pypirc", ".netrc", ".ssh", ".aws", ".azure", ".gcloud"}
 SECRET_NAME = re.compile(r"(^\.env($|\.)|credential|oauth|(^|[-_.])secrets?($|[-_.])|(^|[-_.])tokens?($|[-_.])|^auth\.json$|^id_(rsa|ed25519)|\.(pem|p12|key|keystore)$)", re.I)
 SECRET_CONTENT = re.compile(r"-----BEGIN (?:[A-Z ]*PRIVATE KEY)|\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}|\bGOCSPX-[\w-]+|\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{15,}|(?im:(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password)\s*[:=]\s*['\"][^'\"\n]{8,}['\"])")
 UNQUOTED_SECRET = re.compile(r"(?im)^\s*(?:-\s*)?[\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|authorization)[\"']?\s*[:=]\s*(?!null\b|none\b|false\b|true\b|['\"]['\"])(?:[^\s#,\n]+)")
@@ -49,7 +49,7 @@ def checked_path(root, value):
 
 
 def excluded(value):
-    return any(part in EXCLUDED or part.startswith(".venv") or SECRET_NAME.search(part) for part in PurePosixPath(value).parts)
+    return any(part in EXCLUDED or part.startswith(".venv") or part.endswith(".egg-info") or SECRET_NAME.search(part) for part in PurePosixPath(value).parts)
 
 
 def git(root, arguments, check=True):

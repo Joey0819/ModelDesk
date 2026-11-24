@@ -220,7 +220,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 8px;
+  margin-top: 5px;
   margin-left: 6px;
   align-items: center;
 }
@@ -247,7 +247,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  margin-top: 6px;
+  margin-top: 4px;
   margin-left: 6px;
 }
 
@@ -301,7 +301,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 4px 6px;
-  margin: 6px 0 0 6px;
+  margin: 4px 0 0 6px;
 }
 
 .todo-location-trail {
@@ -422,17 +422,9 @@
 
 .todo-card-actions {
   border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
-  padding-top: 8px;
-  margin-top: 9px;
+  padding-top: 6px;
+  margin-top: 7px;
   gap: 5px 6px;
-}
-
-.todo-card-status-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--muted);
-  font-size: 11px;
 }
 
 .todo-card-action,

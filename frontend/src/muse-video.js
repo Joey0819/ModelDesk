@@ -1,6 +1,4 @@
 const VIDEO_KEYWORDS = /(?:视频|短片|电影|动画|镜头|运镜|分镜|拍摄|画面|vlog|reel|video|cinematic|film|clip|footage|animation|trailer|scene)/i;
-// This existing sample remains available as a sample asset only.
-export const DEFAULT_MUSE_VIDEO_URL = '/muse-media/83e3bb6d-c691-4182-834c-cf7db7a680f6.mp4';
 
 const runtimeVideoUrls = new Map();
 

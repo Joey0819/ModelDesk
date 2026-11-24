@@ -1,10 +1,13 @@
 import ModelPicker from './ModelPicker';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { workbenchApi } from '../api';
 import { applyEvent, hydrateJob } from '../workbench-state';
 import { Icon, Markdown, JobOutput, StagePending, ResultProvenance } from './WorkbenchResults';
 import { readConversationDrafts, reviewContinuation } from '../workbench-sessions';
+import WorkspaceDialog from './WorkspaceDialog';
 import './ProjectWorkspace.css';
+
+const FILE_LIST_LIMIT = 150;
 
 const SCOPES = {
   working: ['工作区改动', '读取实际已暂存、未暂存与未跟踪代码改动。'],
@@ -91,12 +94,39 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
   const modelHandler = useRef(onModelsChange);
   modelHandler.current = onModelsChange;
   const running = isActive(job);
+  const addNameRef = useRef(null);
+  const keepProjectRef = useRef(null);
   const currentJobs = jobs.filter((item) => item.mode === 'review' && item.project_id === projectId);
   const priorReview = reviewContinuation(jobs, projectId);
-  const projectRecency = (item) => jobs.find((entry) => entry.project_id === item.id)?.created_at || item.updated_at || item.created_at || '';
-  const visibleProjects = projects.filter((item) => `${item.name} ${item.path}`.toLowerCase().includes(projectSearch.trim().toLowerCase())).sort((a, b) => String(projectRecency(b)).localeCompare(String(projectRecency(a))));
-  const catalog = project?.files || [];
-  const visibleFiles = catalog.filter((file) => file.path.toLowerCase().includes(fileSearch.toLowerCase()));
+  const projectJobMeta = useMemo(() => {
+    const byProject = new Map();
+    for (const entry of jobs) {
+      if (!entry?.project_id) continue;
+      let meta = byProject.get(entry.project_id);
+      if (!meta) {
+        meta = { latestCreatedAt: entry.created_at || '', reviewCount: 0, reviewRunning: false };
+        byProject.set(entry.project_id, meta);
+      }
+      if (entry.mode === 'review') {
+        meta.reviewCount += 1;
+        if (isActive(entry)) meta.reviewRunning = true;
+      }
+    }
+    return byProject;
+  }, [jobs]);
+  const visibleProjects = useMemo(() => {
+    const query = projectSearch.trim().toLowerCase();
+    const recency = (item) => projectJobMeta.get(item.id)?.latestCreatedAt || item.updated_at || item.created_at || '';
+    return projects
+      .filter((item) => `${item.name} ${item.path}`.toLowerCase().includes(query))
+      .sort((a, b) => String(recency(b)).localeCompare(String(recency(a))));
+  }, [projects, projectSearch, projectJobMeta]);
+  const catalog = useMemo(() => project?.files || [], [project]);
+  const visibleFiles = useMemo(
+    () => catalog.filter((file) => file.path.toLowerCase().includes(fileSearch.toLowerCase())),
+    [catalog, fileSearch],
+  );
+  const shownFiles = visibleFiles.slice(0, FILE_LIST_LIMIT);
   const engineTool = status?.tools?.[engine];
   const engineAvailable = typeof engineTool === 'boolean' ? engineTool : engineTool?.available !== false;
   const validModels = engine === 'chat' ? models.length >= 1 : ['camel', 'crewai'].includes(engine) ? models.length === 2 : models.length >= 2;
@@ -180,7 +210,7 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
   return <main className="workspace project-workspace">
     <header className="workspace-header"><div className="header-title"><button className="mobile-menu icon-button" aria-label="打开导航" onClick={onOpenNavigation}><Icon name="menu" /></button><span className="mode-header-icon"><Icon name="folder" size={22} /></span><div><h1>项目与代码评审</h1><span>选项目，预览代码，再开始评审</span></div></div><button className="subtle-button" onClick={openAdd}><Icon name="plus" size={16} />添加项目</button></header>
     <div className="project-layout">
-      <aside className="project-list"><div className="project-list-heading"><strong>我的项目 <span>{loadingProjects && projects.length === 0 ? '…' : projects.length}</span></strong><button className="icon-button" aria-label="刷新项目列表" onClick={loadProjects}><Icon name="refresh" size={16} /></button></div><input className="project-list-search" aria-label="搜索本地项目" value={projectSearch} onChange={(event) => setProjectSearch(event.target.value)} placeholder="搜索项目名称或路径…" /><div className="project-list-entries">{visibleProjects.map((item) => <button className={`project-list-item ${item.id === projectId ? 'selected' : ''}`} key={item.id} onClick={() => selectProject(item)} title={`${item.name}\n${item.path}`}><Icon name="folder" size={18} /><span><strong title={item.name}>{item.name}</strong><small title={item.path}>{item.path}</small><em>{item.git?.available ? item.git.branch || 'Git 仓库' : '普通文件夹'}{jobs.filter((entry) => entry.mode === 'review' && entry.project_id === item.id).length > 0 && ` · ${jobs.filter((entry) => entry.mode === 'review' && entry.project_id === item.id).length} 次评审`}</em></span>{jobs.some((entry) => entry.project_id === item.id && isActive(entry)) && <span className="nav-running" title="评审正在运行" />}</button>)}</div>{visibleProjects.length === 0 && <p className="project-list-empty">{loadingProjects && projects.length === 0 ? '正在读取本地项目…' : projects.length ? '没有匹配的项目。试试其他名称或路径。' : '还没有项目。添加一个已有的代码文件夹即可开始。'}</p>}<button className="project-list-add" onClick={openAdd}><Icon name="plus" size={16} />添加本地项目</button></aside>
+      <aside className="project-list"><div className="project-list-heading"><strong>我的项目 <span>{loadingProjects && projects.length === 0 ? '…' : projects.length}</span></strong><button className="icon-button" aria-label="刷新项目列表" onClick={loadProjects}><Icon name="refresh" size={16} /></button></div><input className="project-list-search" aria-label="搜索本地项目" value={projectSearch} onChange={(event) => setProjectSearch(event.target.value)} placeholder="搜索项目名称或路径…" /><div className="project-list-entries">{visibleProjects.map((item) => { const meta = projectJobMeta.get(item.id); return <button className={`project-list-item ${item.id === projectId ? 'selected' : ''}`} key={item.id} onClick={() => selectProject(item)} title={`${item.name}\n${item.path}`}><Icon name="folder" size={18} /><span><strong title={item.name}>{item.name}</strong><small title={item.path}>{item.path}</small><em>{item.git?.available ? item.git.branch || 'Git 仓库' : '普通文件夹'}{meta?.reviewCount > 0 && ` · ${meta.reviewCount} 次评审`}</em></span>{meta?.reviewRunning && <span className="nav-running" title="评审正在运行" />}</button>; })}</div>{visibleProjects.length === 0 && <p className="project-list-empty">{loadingProjects && projects.length === 0 ? '正在读取本地项目…' : projects.length ? '没有匹配的项目。试试其他名称或路径。' : '还没有项目。添加一个已有的代码文件夹即可开始。'}</p>}<button className="project-list-add" onClick={openAdd}><Icon name="plus" size={16} />添加本地项目</button></aside>
       <div className="project-content">
         {projectNotice && <p className="resource-notice" role="status">{projectNotice}</p>}{error && <div className="error-banner" role="alert"><span>{error}</span><button className="icon-button" aria-label="关闭错误提示" onClick={() => setError('')}><Icon name="close" size={15} /></button></div>}
         {!projectId ? <div className="project-empty"><Icon name="folder" size={43} /><h2>添加一个项目，开始代码评审</h2><p>选择本机已有的代码文件夹，然后预览要交给模型的代码。</p><ol className="project-start-steps"><li><span>1</span>添加项目</li><li><span>2</span>预览代码</li><li><span>3</span>开始评审</li></ol><button className="primary-button" onClick={openAdd}><Icon name="plus" size={16} />添加本地项目</button><small>源码按所选范围读取，结果会说明实际覆盖的文件与行号。</small></div> : !project ? <StagePending text="正在读取项目与文件清单" running /> : <>
@@ -190,7 +220,7 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
             <ol className="project-progress-steps" aria-label="代码评审步骤"><li className="done"><Icon name="check" size={15} /><span>已选择项目</span></li><li className={snapshot ? 'done' : 'current'}>{snapshot ? <Icon name="check" size={15} /> : <span className="step-marker">2</span>}<span>预览代码</span></li><li className={snapshot ? 'current' : ''}><span className="step-marker">3</span><span>开始评审</span></li></ol>
             <section className="review-scope-panel"><header><div><h3>准备要审查的代码</h3><p>先检查模型将看到的内容，确认后再开始。</p></div></header><label className="review-scope-select"><span>审查范围</span><select value={scope} disabled={running} onChange={(event) => changeScope(event.target.value)}>{Object.entries(SCOPES).map(([value, labels]) => <option key={value} value={value} disabled={!project.git?.available && value !== 'selected'}>{labels[0]}</option>)}</select></label><p className="scope-description">{SCOPES[scope]?.[1]}</p>
               {scope === 'branch' && <label className="base-ref-input"><span>比较基准</span><input value={baseRef} onChange={(event) => { setBaseRef(event.target.value); setSnapshot(null); }} placeholder="分支、标签或提交，例如 origin/main" disabled={running} /></label>}
-              {scope === 'selected' && <div className="file-selector"><header><input aria-label="搜索项目文件" value={fileSearch} onChange={(event) => setFileSearch(event.target.value)} placeholder="搜索文件路径…" /><span>已选 {files.length} 个文件</span></header><div>{visibleFiles.map((file) => <label key={file.path}><input type="checkbox" checked={files.includes(file.path)} disabled={running} onChange={() => toggleFile(file.path)} /><span title={file.path}>{file.path}</span><small>{file.status}</small></label>)}</div>{catalog.length === 0 && <p className="result-note">没有可供审查的文件。请刷新项目，或检查文件清单中的排除说明。</p>}</div>}
+              {scope === 'selected' && <div className="file-selector"><header><input aria-label="搜索项目文件" value={fileSearch} onChange={(event) => setFileSearch(event.target.value)} placeholder="搜索文件路径…" /><span>已选 {files.length} 个文件</span></header><div>{shownFiles.map((file) => <label key={file.path}><input type="checkbox" checked={files.includes(file.path)} disabled={running} onChange={() => toggleFile(file.path)} /><span title={file.path}>{file.path}</span><small>{file.status}</small></label>)}</div>{visibleFiles.length > FILE_LIST_LIMIT && <p className="result-note">仅显示前 {FILE_LIST_LIMIT} 个（共 {visibleFiles.length} 个匹配文件），请用上方搜索框缩小范围。</p>}{catalog.length === 0 && <p className="result-note">没有可供审查的文件。请刷新项目，或检查文件清单中的排除说明。</p>}</div>}
               <div className="scope-preview-action"><span>{snapshot ? '范围改变后，请重新预览。' : '下一步会显示纳入、排除与截断的代码。'}</span><button className={snapshot ? 'subtle-button' : 'primary-button'} disabled={!canPreview} onClick={preview}><Icon name="code" size={16} />{previewing ? '正在生成预览' : snapshot ? '重新预览代码' : '预览要审查的代码'}</button></div>
             </section>
             {snapshot && <><details className="project-snapshot-preview"><summary><Icon name="code" size={18} /><span><strong>代码预览已准备</strong><small>{snapshot.files?.length || 0} 个文件 · {SCOPES[snapshot.scope]?.[0] || snapshot.scope}{snapshot.coverage?.complete === false ? ' · 覆盖范围有限' : ''}</small></span><span className="snapshot-preview-link">查看代码与覆盖范围</span><Icon name="chevron" size={16} /></summary><SnapshotManifest snapshot={snapshot} focus={null} /></details>{!snapshot.files?.length && <div className="project-empty-snapshot"><strong>当前范围没有可审查的代码</strong><p>可以改为“指定文件”，选择需要检查的文件后重新预览。</p><button className="subtle-button" disabled={running} onClick={() => changeScope('selected')}>改为指定文件</button></div>}
@@ -205,7 +235,7 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
         </>}
       </div>
     </div>
-    {addOpen && <div className="project-modal-backdrop"><section className="project-add-modal" role="dialog" aria-modal="true" aria-labelledby="project-add-title"><header><div><h2 id="project-add-title">{editingProject ? '编辑项目登记' : '添加本地项目'}</h2><p>选择已有的代码文件夹，下一步预览代码。</p></div><button className="icon-button" aria-label="关闭添加项目" onClick={() => setAddOpen(false)}><Icon name="close" size={19} /></button></header><form onSubmit={addProject}><label><span>项目名称</span><input value={addName} onChange={(event) => setAddName(event.target.value)} placeholder="留空时使用文件夹名称" /></label><label><span>本地文件夹路径</span><div className="project-path-input"><input value={addPath} onChange={(event) => setAddPath(event.target.value)} placeholder="/Users/…/Project/项目目录" required /><button type="button" className="subtle-button" disabled={!nativeChooser || choosing} onClick={chooseDirectory}><Icon name="folder" size={15} />{choosing ? '正在选择' : '选择文件夹'}</button></div></label><p className="directory-picker-note">{nativeChooser ? '可选择项目文件夹，或粘贴其完整路径。' : '浏览器中请粘贴本机文件夹完整路径；桌面应用支持直接选择。'}</p>{error && <p className="output-error" role="alert">{error}</p>}<footer><button type="button" className="subtle-button" onClick={() => setAddOpen(false)}>取消</button><button type="submit" className="primary-button" disabled={!addPath.trim() || adding}>{adding ? '正在读取项目' : editingProject ? '保存登记' : '添加项目并继续'}</button></footer></form></section></div>}
-    {unregisterOpen && <div className="project-modal-backdrop"><section className="project-add-modal" role="dialog" aria-modal="true" aria-labelledby="project-unregister-title"><header><div><h2 id="project-unregister-title">解除项目登记</h2><p>仅解除登记，原文件夹与代码文件不会删除。</p></div><button className="icon-button" aria-label="关闭解除登记" onClick={() => setUnregisterOpen(false)}><Icon name="close" size={18} /></button></header><p className="project-unregister-summary">{project?.name}<br />{project?.path}</p><footer><button className="subtle-button" onClick={() => setUnregisterOpen(false)}>保留登记</button><button className="primary-button" onClick={unregisterProject} disabled={adding}>{adding ? '正在解除' : '仅解除登记'}</button></footer></section></div>}
+    {addOpen && <WorkspaceDialog className="project-add-modal" aria-labelledby="project-add-title" onDismiss={() => setAddOpen(false)} focusRef={addNameRef} dismissOutside><header><div><h1 id="project-add-title">{editingProject ? '编辑项目登记' : '添加本地项目'}</h1><p>选择已有的代码文件夹，下一步预览代码。</p></div><button type="button" className="icon-button" aria-label="关闭添加项目" onClick={() => setAddOpen(false)}><Icon name="close" size={19} /></button></header><form onSubmit={addProject}><label><span>项目名称</span><input ref={addNameRef} value={addName} onChange={(event) => setAddName(event.target.value)} placeholder="留空时使用文件夹名称" /></label><label><span>本地文件夹路径</span><div className="project-path-input"><input value={addPath} onChange={(event) => setAddPath(event.target.value)} placeholder="/Users/…/Project/项目目录" required /><button type="button" className="subtle-button" disabled={!nativeChooser || choosing} onClick={chooseDirectory}><Icon name="folder" size={15} />{choosing ? '正在选择' : '选择文件夹'}</button></div></label><p className="directory-picker-note">{nativeChooser ? '可选择项目文件夹，或粘贴其完整路径。' : '浏览器中请粘贴本机文件夹完整路径；桌面应用支持直接选择。'}</p>{error && <p className="output-error" role="alert">{error}</p>}<footer><button type="button" className="subtle-button" onClick={() => setAddOpen(false)}>取消</button><button type="submit" className="primary-button" disabled={!addPath.trim() || adding}>{adding ? '正在读取项目' : editingProject ? '保存登记' : '添加项目并继续'}</button></footer></form></WorkspaceDialog>}
+    {unregisterOpen && <WorkspaceDialog className="project-add-modal" aria-labelledby="project-unregister-title" onDismiss={() => setUnregisterOpen(false)} focusRef={keepProjectRef} dismissOutside><header><div><h1 id="project-unregister-title">解除项目登记</h1><p>仅解除登记，原文件夹与代码文件不会删除。</p></div><button type="button" className="icon-button" aria-label="关闭解除登记" onClick={() => setUnregisterOpen(false)}><Icon name="close" size={18} /></button></header><p className="project-unregister-summary">{project?.name}<br />{project?.path}</p><footer><button type="button" ref={keepProjectRef} className="subtle-button" onClick={() => setUnregisterOpen(false)}>保留登记</button><button type="button" className="primary-button" onClick={unregisterProject} disabled={adding}>{adding ? '正在解除' : '仅解除登记'}</button></footer></WorkspaceDialog>}
   </main>;
 }

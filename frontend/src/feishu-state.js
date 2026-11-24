@@ -1,9 +1,9 @@
 const strings = (value) => Array.isArray(value) ? [...new Set(value.filter((item) => typeof item === 'string').map((item) => item.trim()).filter(Boolean))] : [];
 export const FEISHU_SETUP_URL = 'https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-';
 export const feishuSenderIds = (value) => strings(String(value || '').split(/[\s,，;；]+/));
-export const feishuOwnerIds = (value) => strings(value);
-export const FEISHU_OWNER_PATTERN = /^ou_[A-Za-z0-9_-]{1,180}$/;
-export const validFeishuOwner = (value) => FEISHU_OWNER_PATTERN.test(String(value || ''));
+const feishuOwnerIds = (value) => strings(value);
+const FEISHU_OWNER_PATTERN = /^ou_[A-Za-z0-9_-]{1,180}$/;
+const validFeishuOwner = (value) => FEISHU_OWNER_PATTERN.test(String(value || ''));
 export function feishuBinding(value = {}) {
   return {
     chat_id: typeof value.chat_id === 'string' ? value.chat_id : '', name: typeof value.name === 'string' ? value.name : '',

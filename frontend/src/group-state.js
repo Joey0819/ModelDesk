@@ -9,8 +9,8 @@ export const groupSubmissionKey = (projectId, roomId) => `${groupScopeKey(projec
 export const groupDispatchKey = (projectId, roomId, channel) => `${groupScopeKey(projectId)}:${roomId || 'unassigned'}:dispatch:${channel}`;
 export const groupActive = (job) => ['running', 'queued'].includes(job?.status);
 export const groupDeliveryMode = (job) => job?.group_delivery_mode === 'auto' || job?.result?.delivery ? 'auto' : 'discussion';
-export const GROUP_OUTPUT_FORMATS = ['auto', 'text', 'illustrated', 'video'];
-export const GROUP_MEDIA_PROVIDERS = ['auto', 'openai', 'gemini', 'muse'];
+const GROUP_OUTPUT_FORMATS = ['auto', 'text', 'illustrated', 'video'];
+const GROUP_MEDIA_PROVIDERS = ['auto', 'openai', 'gemini', 'muse'];
 export function documentOutputOptions(value = {}) {
   return {
     documentFormats: Array.isArray(value.documentFormats) ? [...new Set(value.documentFormats.filter((format) => ['docx', 'pdf', 'html'].includes(format)))] : null,

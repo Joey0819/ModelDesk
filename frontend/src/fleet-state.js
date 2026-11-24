@@ -12,7 +12,7 @@ export const PLATFORM_LABELS = {
   windows: 'Windows',
 };
 
-export const OFFLINE_AFTER_SECONDS = 90;
+const OFFLINE_AFTER_SECONDS = 90;
 
 /**
  * Map a node to its derived status. The server already sends `status`,

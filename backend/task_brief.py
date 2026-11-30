@@ -35,6 +35,10 @@ def build_brief(context, *, goal=None, requirements=None):
              "precedence": "later_user_revision_over_conflicts_keep_unmodified_originals"}
     # Full text already exists in requests. The summary endpoint can expose it
     # once without copying long originals into every step receipt.
+    if context.get("revision_source_job_id"):
+        value["revision_source_job_id"] = context["revision_source_job_id"]
+        if latest.get("step_id"):
+            value["artifact_ref"]["step_id"] = latest["step_id"]
     value["sha256"] = fingerprint(value)
     return value
 

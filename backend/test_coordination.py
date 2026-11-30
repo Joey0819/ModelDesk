@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import io
 import json
 import tempfile
 import unittest
@@ -299,6 +300,92 @@ class CoordinationTests(unittest.IsolatedAsyncioTestCase):
                 runtime.assert_not_awaited()
                 self.assertEqual(delivery["status"], "complete", delivery["limitations"])
                 self.assertFalse(any(step["kind"] == "muse" for step in delivery["steps"]))
+
+    async def test_visibility_revision_observes_reused_images_without_sending_pixels_to_native_roles(self):
+        from PIL import Image
+        from backend import delivery_media
+        from backend.task_context import build_task_context
+
+        writer, reader = self.job["group_team_snapshot"]["members"]
+        writer["model"] = "agent:antigravity:gemini-4-writer"
+        layout = {"id": "layout", "kind": "model", "name": "排版者", "model": "agent:antigravity:gemini-4-layout", "role": "排版"}
+        artist = {"id": "artist", "kind": "image", "name": "绘画者", "model": "gpt-image-test", "role": "绘图"}
+        self.job["group_team_snapshot"]["members"] = [writer, layout, reader, artist]
+        self.job["group_recipient_member_ids"] = ["writer", "layout", "reader", "artist"]
+        title = "为什么现在的 AI 回答前要停顿几十秒"
+        original = f"# {title}\n\n推理模型在作答阶段分配计算资源，延迟与题目难度以及推理预算有关。"
+        owner = {**self.job, "id": str(uuid.uuid4()), "created_at": "2026-11-22T09:00:00Z", "status": "complete",
+                 "prompt": "给本周公众号写一篇推理模型文章，包含两张配图", "external_source": {"platform": "routine"}}
+        self.job.update(created_at="2026-11-30T09:00:00Z", group_context_mode="continue", group_output_format="auto",
+                        group_coordinator_model="agent:antigravity:gemini-4-editor", group_revision_source_id=owner["id"],
+                        models=[writer["model"], layout["model"], reader["model"], artist["model"], "agent:antigravity:gemini-4-editor"],
+                        prompt="I couldn't see any text and the picture ,rework")
+        store = delivery_media.DeliveryMediaStore(Path(self.tmp.name).resolve() / "media")
+        source_assets = []
+        for index, color in enumerate(["navy", "darkgreen"], 1):
+            image = io.BytesIO()
+            Image.new("RGB", (64, 32), color).save(image, format="PNG")
+            source_assets.append(store.save_bytes(owner, image.getvalue(), kind="image", provider="openai", model="image",
+                                                   slot_id=f"role-illustrate-{index}", caption=f"原章节图注 {index}"))
+        owner["result"] = {"delivery": {"status": "partial", "content": original, "title": title, "media": source_assets}}
+        self.manager.jobs[owner["id"]] = owner
+        self.job["_task_context"] = build_task_context(self.manager.jobs, self.job)
+        final_body = (original + "\n\n{{media:role-illustrate-1}}\n\n图一：左侧是预训练投入，右侧是作答阶段追加的计算。"
+                      "\n\n## 阶梯计费核对\n\n前100件单价10元，后40件单价8元，合计1320元，再减100元得到1220元。\n\n"
+                      f"![图二：阶梯计费和满减]({source_assets[1]['url']})")
+        native_models, vision = [], []
+        raw_model_output = group_delivery.model_output
+
+        async def native(prompt, *, model=None):
+            native_models.append(model)
+            self.assertNotIn("base64,", prompt)
+            self.assertIn(title, prompt)
+            if "你是项目统筹者" in prompt:
+                return json.dumps(plan([
+                    {"id": "draft", "member_id": "writer", "instruction": "保留旧主题", "expected_output": "正文"},
+                    {"id": "facts", "member_id": "reader", "instruction": "看图核查", "expected_output": "审阅", "depends_on": ["draft"]},
+                    {"id": "layout", "member_id": "layout", "instruction": "安排图位", "expected_output": "排版", "depends_on": ["facts"]},
+                ]))
+            self.assertIn("两端之间有流程箭头", prompt)
+            if "最终交付编辑" in prompt:
+                return json.dumps({"title": title, "content": final_body, "missing_outputs": []})
+            return final_body
+
+        async def provider(job, model, system, prompt, **kwargs):
+            if model.startswith("agent:"):
+                self.assertEqual(kwargs.get("image_parts"), [])
+                return await raw_model_output(job, model, system, prompt, **kwargs)
+            self.assertEqual(model, reader["model"])
+            self.assertEqual(len(kwargs["image_parts"]), 2)
+            self.assertTrue(all(part["image_url"]["url"].startswith("data:image/jpeg;base64,") for part in kwargs["image_parts"]))
+            assets = self.job["result"]["delivery"]["media"]
+            if "视觉审查成员" in system:
+                vision.append("handoff")
+                return json.dumps({"observations": [{"asset_id": asset["id"], "observation": "两端之间有流程箭头"} for asset in assets]}), False
+            if "交付审查者" in system:
+                vision.append("final")
+                self.assertTrue(all(asset["url"] in prompt.split("完整成品：\n")[-1] for asset in assets))
+                return json.dumps({"goal_met": True, "missing_requirements": [], "checks": [
+                    {"requirement_id": identifier, "met": True, "evidence_status": "verified", "reason": "正文与图位符合要求"}
+                    for identifier in ["body", "media-image"]]}), False
+            vision.append("role")
+            return "核对原稿与两张图片的顺序。", False
+
+        with patch("backend.delivery_media.store", store), \
+             patch("backend.antigravity_agent.run_antigravity_agent", side_effect=native), \
+             patch("backend.media_providers.generate_image", AsyncMock()) as generate:
+            delivery = (await self.run_delivery(provider))["delivery"]
+        generate.assert_not_awaited()
+        self.assertEqual(delivery["status"], "complete", delivery["limitations"])
+        self.assertEqual(native_models, ["gemini-4-editor", "gemini-4-writer", "gemini-4-layout", "gemini-4-editor"])
+        self.assertEqual(vision, ["handoff", "role", "final"])
+        self.assertEqual([asset["sha256"] for asset in delivery["media"]], [asset["sha256"] for asset in source_assets])
+        self.assertEqual(delivery["reviews"][0]["member_id"], reader["id"])
+        self.assertTrue(delivery["reviews"][0]["independent_model"])
+        ids = [asset["id"] for asset in delivery["media"]]
+        self.assertEqual(delivery["reviews"][0]["visual_input_asset_ids"], ids)
+        self.assertEqual(delivery["steps"][2]["input_context"]["peer_observation_asset_ids"], ids)
+        self.assertNotIn("base64,", json.dumps(delivery))
 
     async def test_native_dispatch_preserves_each_roles_video_quota(self):
         self.job.update(group_output_format="auto", group_media_provider="muse")

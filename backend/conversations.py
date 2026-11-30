@@ -117,7 +117,7 @@ def build_history(jobs, job, reserved_chars=0):
     remaining, truncated = budget, False
     grouped = job.get("mode") == "group" and bool(job.get("group_room_id"))
     from .task_context import is_composer_task, is_feishu_task, task_records
-    scoped = grouped and is_feishu_task(job)
+    scoped = grouped and (is_feishu_task(job) or bool(job.get("group_revision_source_id")))
     if scoped:
         prior = task_records(jobs, job)[::-1]
         boundary = prior[-1] if prior else None

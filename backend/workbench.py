@@ -350,6 +350,16 @@ class JobManager:
         from .attachments import store as assets
         if metadata:
             job.update(metadata)
+        if job.get("group_room_id"):
+            from .task_context import bind_revision_source, task_records
+            bind_revision_source(self.jobs, job)
+            if job.get("group_revision_source_id") and job.get("group_agent_sources"):
+                # Ordinary discussion carries recent runtime replies. On a revision
+                # only replies attached to its actual source turns can follow it.
+                from .group_tasks import manager as group_tasks
+                ancestors = {item["id"] for item in task_records(self.jobs, job)}
+                job["group_agent_sources"] = [source for source in job["group_agent_sources"]
+                    if group_tasks.records.get(source["task_id"], {}).get("parent_job_id") in ancestors]
         from .project_memory import capture as capture_project_memory
         job["project_memory"] = capture_project_memory(job.get("project_id"))
         # Reserve the worker first. It cannot start until the checkpoint has

@@ -34,6 +34,7 @@ import {
   groupMessageRequest,
   groupMessages,
   groupRecipients,
+  groupRevisionSource,
   groupTimeline,
   groupDeliveryMode,
   detectComposerTrigger,
@@ -115,6 +116,26 @@ test('a pending send retains its frozen settings through reload and recognizes e
   assert.equal(groupSubmissionMatches(restored, { ...body, attachment_ids: ['file-2'] }, 'discuss_agent'), false);
   assert.equal(groupSubmissionMatches(restored, body, 'relay'), false);
   assert.equal(readGroupDraft({ getItem: () => JSON.stringify({ contextMode: 'fresh' }) }, 'p', 'r').contextMode, 'fresh');
+});
+
+test('an explicit revision source stays with its room draft and participates in send receipt matching', () => {
+  const revisionSource = { jobId: 'earlier-draft', label: 'Earlier draft' };
+  const draft = { prompt: 'Revise the introduction', revisionSource };
+  const storage = { getItem: (key) => key === groupDraftKey('project-a', 'room-a') ? JSON.stringify(draft) : null };
+  const restored = readGroupDraft(storage, 'project-a', 'room-a');
+  assert.deepEqual(restored.revisionSource, revisionSource);
+  assert.equal(readGroupDraft(storage, 'project-a', 'room-b').revisionSource, null);
+  assert.equal(readGroupDraft(storage, 'project-b', 'room-a').revisionSource, null);
+  assert.equal(readGroupDraft({ getItem: () => JSON.stringify({ ...draft, contextMode: 'fresh' }) }, 'project-a', 'room-a').revisionSource, null);
+  const body = groupMessageRequest(restored);
+  assert.equal(body.revision_source_job_id, revisionSource.jobId);
+  assert.equal(Object.hasOwn(body, 'revisionSource'), false);
+  const pending = createGroupSubmission(body, 'relay');
+  assert.equal(groupSubmissionMatches(pending, groupMessageRequest(restored), 'relay'), true);
+  assert.equal(groupSubmissionMatches(pending, groupMessageRequest({ ...restored, revisionSource: { ...revisionSource, jobId: 'later-draft' } }), 'relay'), false);
+  assert.equal(groupSubmissionMatches(pending, groupMessageRequest({ ...restored, revisionSource: null }), 'relay'), false);
+  assert.equal(Object.hasOwn(groupMessageRequest({ ...restored, contextMode: 'fresh' }), 'revision_source_job_id'), false);
+  assert.equal(Object.hasOwn(groupMessageRequest({ prompt: 'Revise the earlier draft', context: { revision_source_job_id: revisionSource.jobId } }), 'revision_source_job_id'), false);
 });
 
 test('document delivery choices survive room reload and map to exact backend fields without becoming shared context', () => {
@@ -238,6 +259,38 @@ test('automatic delivery timeline distinguishes execution progress, full results
   assert.match(blocked, /尚未生成完整成果/); assert.doesNotMatch(blocked, /查看完整成果/);
   const mode = renderToStaticMarkup(React.createElement(GroupDeliveryModeSelector, { value: 'auto', onChange() {} }));
   assert.match(mode, /aria-pressed="true" class="selected">自动完成/); assert.match(mode, /仅讨论/);
+});
+
+test('only actual local group or routine work offers a draft revision action, even if final delivery was blocked', () => {
+  const discussion = { ...job, mode: 'group', group_delivery_mode: 'discussion', conversation_id: room.id };
+  const draftTitle = '为什么现在的 AI 回答前要停顿几十秒';
+  const step = { id: 'draft', kind: 'model', status: 'complete', output: `# ${draftTitle} ##\n\nThe saved article body`, output_sha256: 'a'.repeat(64) };
+  const delivery = { status: 'blocked', title: '每周AI热点知识公众号图文文章', steps: [step] };
+  const routine = { ...discussion, group_delivery_mode: 'auto', external_source: { platform: 'routine' }, result: { delivery } };
+  const render = (record) => renderToStaticMarkup(React.createElement(GroupTurn, { job: record, room, onOpenArtifacts() {}, onRevise() {} }));
+  assert.deepEqual(groupRevisionSource(routine, room), { jobId: job.id, label: draftTitle });
+  assert.match(render(routine), /任务未完成.*基于本轮修改/);
+  assert.match(render(discussion), /基于本轮修改/);
+  assert.match(render({ ...discussion, group_revision_source_id: 'origin-job' }), /data-revision-origin-job="origin-job">修改底稿 · origin-job/);
+  const legacy = { ...routine, result: { delivery: { ...delivery, steps: [{ ...step, output_sha256: undefined }] }, messages: [{ step_id: step.id, content: step.output }] } };
+  assert.match(render(legacy), /基于本轮修改/);
+  for (const origin of [
+    { ...routine, external_source: { platform: 'feishu' } },
+    { ...routine, external_source: { platform: 'other' } },
+    { ...routine, group_room_id: 'room-b' },
+    { ...routine, conversation_id: 'room-b' },
+    { ...routine, project_id: 'project-b' },
+    { ...routine, mode: 'group_agent' },
+    { ...routine, status: 'running' },
+    { ...routine, result: { delivery: { ...delivery, steps: [{ ...step, output: ' ' }] } } },
+    { ...routine, result: { delivery: { ...delivery, steps: [{ ...step, truncated: true }] } } },
+    { ...routine, result: { delivery: { ...delivery, steps: [{ ...step, output_kind: 'image' }] } } },
+    { ...routine, result: { delivery: { ...delivery, steps: [{ ...step, output_sha256: undefined }] } } },
+    { ...discussion, result: { messages: [{ ...job.result.messages[0], phase: 'plan' }] } },
+  ]) {
+    assert.equal(groupRevisionSource(origin, room), null);
+    assert.doesNotMatch(render(origin), /基于本轮修改/);
+  }
 });
 
 test('automatic delivery replay and context retain real final content without treating unfinished plans as output', () => {

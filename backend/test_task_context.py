@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import io
 import json
 import tempfile
@@ -20,6 +21,55 @@ def turn(index, prompt, **extra):
 
 
 class TaskMemoryTests(unittest.TestCase):
+    def test_rework_opens_the_routine_article_and_its_own_images_even_after_other_work(self):
+        from backend.conversations import build_history
+        def step(identifier, text):
+            return dict(id=identifier, kind="model", status="complete", output_kind="text", output=text,
+                        output_sha256=hashlib.sha256(text.encode()).hexdigest(), member_id=identifier)
+        draft = step("writer", "# Why does AI pause?\nReal article")
+        review = step("editor", '```html\n<article><h1>Reviewed title</h1><p>100 × 10 + 40 × 8</p><svg>placeholder</svg></article><script>doEvil()</script>\n```')
+        corrupt = {**draft, "id": "tampered", "output": "another article"}
+        original = turn(1, "每周科普文章", external_source={"platform": "routine"}, group_context_mode="fresh",
+                        result={"delivery": {"status": "blocked", "content": "", "steps": [draft, review, corrupt]}})
+        image_id = str(uuid.uuid4())
+        original["result"]["delivery"]["media"] = [dict(id=image_id, job_id=original["id"], project_id=None,
+                                                        sha256="a" * 64, kind="image")]
+        wrong = turn(0, "private", external_source={"platform": "feishu"}, result=original["result"])
+        other_room = {**original, "id": str(uuid.uuid4()), "created_at": "2026-10-28T01:02:00Z",
+                      "group_room_id": "another", "conversation_id": "another", "group_title": "Same"}
+        other_project = {**original, "id": str(uuid.uuid4()), "project_id": "other", "group_title": "Same"}
+        newer = turn(4, "unrelated later work", group_context_mode="fresh",
+                     result={"delivery": {"content": "an entirely different article", "status": "complete"}})
+        jobs = {j["id"]: j for j in (wrong, original, other_room, other_project, newer)}
+        rework = turn(3, "I couldn't see any text and the picture ,rework")
+        task_context.bind_revision_source(jobs, rework)
+        self.assertEqual(rework["group_revision_source_id"], original["id"])
+        rework["created_at"] = "2026-10-28T01:05:00Z"  # Replay it after the newer job.
+        context = task_context.build_task_context(jobs, rework)
+        self.assertEqual(context["revision_source_job_id"], original["id"])
+        self.assertEqual(context["artifact"]["content"], draft["output"])
+        self.assertEqual(context["artifact"]["status"], "working_draft")
+        self.assertEqual([item["id"] for item in context["reference_media"]], [image_id])
+        self.assertEqual(len(context["working_drafts"]), 1)
+        self.assertEqual(context["working_drafts"][0]["source_sha256"], review["output_sha256"])
+        self.assertEqual(context["working_drafts"][0]["content"], "Reviewed title\n100 × 10 + 40 × 8")
+        self.assertNotIn("content", task_context.context_summary(context)["working_drafts"][0])
+        self.assertEqual([item["job_id"] for item in build_history(jobs, rework)["metadata"]["references"]], [original["id"]])
+        for unowned in (other_room, other_project, wrong):
+            with self.assertRaises(HTTPException):
+                task_context.bind_revision_source(jobs, {**rework, "group_revision_source_id": unowned["id"]})
+        for changes in ({"external_source": {"platform": "feishu"}}, {"group_context_mode": "fresh"}):
+            with self.assertRaises(HTTPException):
+                task_context.bind_revision_source(jobs, {**rework, **changes})
+        self.assertEqual(task_context.task_records(jobs, {**rework, "group_context_mode": "fresh"}), [])
+
+    def test_short_rework_without_existing_work_requires_a_draft_before_generation(self):
+        request = turn(1, "I couldn't see any text and the picture ,rework")
+        with self.assertRaises(HTTPException) as error:
+            task_context.bind_revision_source({}, request)
+        self.assertEqual(error.exception.status_code, 422)
+        self.assertIsNone(task_context.bind_revision_source({}, {**request, "attachment_ids": ["provided"]}))
+
     def test_document_preferences_survive_first_run_failure_and_reset_at_task_boundary(self):
         initial = turn(0, "写报告", group_context_mode="fresh", group_document_formats=["docx", "pdf"], group_document_layout="compact")
         initial["status"] = "error"

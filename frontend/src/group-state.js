@@ -9,6 +9,38 @@ export const groupSubmissionKey = (projectId, roomId) => `${groupScopeKey(projec
 export const groupDispatchKey = (projectId, roomId, channel) => `${groupScopeKey(projectId)}:${roomId || 'unassigned'}:dispatch:${channel}`;
 export const groupActive = (job) => ['running', 'queued'].includes(job?.status);
 export const groupDeliveryMode = (job) => job?.group_delivery_mode === 'auto' || job?.result?.delivery ? 'auto' : 'discussion';
+
+function revisionSourceDraft(value) {
+  if (typeof value?.jobId !== 'string' || !value.jobId.trim()) return null;
+  const label = typeof value.label === 'string' ? value.label.trim().slice(0, 160) : '';
+  return { jobId: value.jobId.trim(), label: label || '所选群聊记录' };
+}
+
+function markdownDraftTitle(content) {
+  return typeof content === 'string' ? /^ {0,3}#[ \t]+([^\r\n]+)/m.exec(content)?.[1].trim().replace(/[ \t]+#+$/, '') : undefined;
+}
+
+export function groupRevisionSource(job, room) {
+  if (!room?.id || job?.mode !== 'group' || job.group_room_id !== room.id || job.conversation_id !== room.id || (job.project_id || null) !== (room.project_id || null)
+    || !['complete', 'error', 'interrupted', 'cancelled'].includes(job.status)) return null;
+  const platform = job.external_source?.platform;
+  if (platform && platform !== 'routine') return null;
+
+  const hasText = (value) => typeof value === 'string' && Boolean(value.trim());
+  const delivery = job.result?.delivery;
+  const messages = Array.isArray(job.result?.messages) ? job.result.messages.filter((message) => message && !message.error && !message.incomplete && hasText(message.content)) : [];
+  const draftSteps = (Array.isArray(delivery?.steps) ? delivery.steps : []).filter((step) =>
+    step?.kind === 'model' && (step.output_kind ?? 'text') === 'text' && step.status === 'complete' && !step.truncated && hasText(step.output)
+    && (step.output_sha256 ? /^[a-f0-9]{64}$/.test(step.output_sha256) : messages.some((message) => message.step_id === step.id && message.content === step.output)));
+  const deliveryDraft = hasText(delivery?.content) || draftSteps.length > 0;
+  const discussionDraft = !delivery && job.group_delivery_mode === 'discussion' && messages.some((message) => message.phase !== 'plan');
+  if (!deliveryDraft && !discussionDraft) return null;
+
+  const title = markdownDraftTitle(delivery?.content) || draftSteps.map((step) => markdownDraftTitle(step.output)).find(Boolean) || delivery?.title;
+  const label = hasText(title) && !['完整交付结果', '正在安排协作任务'].includes(title) ? title : job.prompt;
+  return revisionSourceDraft({ jobId: job.id, label: hasText(label) ? label.replace(/\s+/g, ' ') : '' });
+}
+
 const GROUP_OUTPUT_FORMATS = ['auto', 'text', 'illustrated', 'video'];
 const GROUP_MEDIA_PROVIDERS = ['auto', 'openai', 'gemini', 'muse'];
 export function documentOutputOptions(value = {}) {
@@ -61,6 +93,7 @@ export function readGroupDraft(storage, projectId, roomId) {
     context: { ...EMPTY_CONTEXT, ...(value.context || {}), project_id: projectId || null },
     contextTurns: [1, 4, 6, 8, 12].includes(value.contextTurns) ? value.contextTurns : 6,
     contextMode: value.contextMode === 'fresh' ? 'fresh' : 'continue',
+    revisionSource: value.contextMode === 'fresh' ? null : revisionSourceDraft(value.revisionSource),
   };
 }
 
@@ -127,11 +160,13 @@ export function mergeRoomJobs(current, incoming, projectId, roomId) {
   }
   return [...values.values()].sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || a.id.localeCompare(b.id));
 }
-export function groupMessageRequest({ prompt, recipientIds = [], context = {}, contextTurns = 6, contextMode = 'continue', rounds = 1, deliveryMode = 'auto', backgroundMode = true, outputFormat, imageCount, mediaProvider, documentFormats, documentLayout }) {
+export function groupMessageRequest({ prompt, recipientIds = [], context = {}, contextTurns = 6, contextMode = 'continue', rounds = 1, deliveryMode = 'auto', backgroundMode = true, outputFormat, imageCount, mediaProvider, documentFormats, documentLayout, revisionSource }) {
   const allowed = ['snapshot_id', 'attachment_ids', 'include_project_assets', 'knowledge_ids', 'memory_ids', 'memory_scope', 'remember', 'tools', 'mcp_server_ids', 'muse_task_id'];
   const boundedRounds = [1, 2, 3, 4, 5, 6].includes(Number(rounds)) ? Number(rounds) : 1;
   const output = groupOutputOptions({ outputFormat, imageCount, mediaProvider });
   const memory = { context_mode: contextMode === 'fresh' ? 'fresh' : 'continue' };
+  const source = revisionSourceDraft(revisionSource);
+  if (source && memory.context_mode === 'continue') memory.revision_source_job_id = source.jobId;
   if (documentFormats !== undefined || documentLayout !== undefined) {
     const documents = documentOutputOptions({ documentFormats, documentLayout });
     memory.document_formats = documents.documentFormats;

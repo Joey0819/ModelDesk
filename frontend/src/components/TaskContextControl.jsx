@@ -1,12 +1,13 @@
 import { useRef } from 'react';
 
-export default function TaskContextControl({ value, onChange, disabled, jobs = [] }) {
+export default function TaskContextControl({ value, onChange, disabled, jobs = [], hasRevisionSource = false }) {
   const memoryDialog = useRef(null);
   const latest = jobs.findLast((job) => !job.external_source?.platform);
   const previous = latest?.context_history;
   const memory = latest?.task_context;
   const brief = latest?.result?.delivery?.task_brief || latest?.task_brief;
   const fresh = value === 'fresh';
+  const continuation = hasRevisionSource ? '沿用所选底稿及对应的修改要求，所有执行成员共享。' : '沿用原始目标、历次修改和最新底稿；失败不会清空，所有执行成员共享。';
   const documents = memory?.reference_documents || [];
   const documentCount = documents.reduce((total, item) => total + (item.asset_ids?.length ?? item.names?.length ?? 0), 0);
   const mediaCount = memory?.reference_media?.length || 0;
@@ -15,7 +16,7 @@ export default function TaskContextControl({ value, onChange, disabled, jobs = [
       <option value="continue">继续本群任务</option>
       <option value="fresh">开始新任务，不带入旧对话</option>
     </select></label>
-    <small>{value === 'fresh' ? '保留旧记录；本轮从新目标开始。已选项目资料仍有效。' : '沿用原始目标、历次修改和最新底稿；失败不会清空，所有执行成员共享。'}</small>
+    <small>{fresh ? '保留旧记录；本轮从新目标开始。已选项目资料仍有效。' : continuation}</small>
     {memory && <><button type="button" className="task-memory-button" onClick={() => memoryDialog.current?.showModal()}>{fresh ? '查看上次执行记忆（本轮不带入）' : `上次执行记忆 · ${memory.requests?.length || 0} 条要求${memory.artifact ? ' · 已保留底稿' : ''}${mediaCount ? ` · ${mediaCount} 份素材` : ''}`}</button>
       <dialog ref={memoryDialog} className="task-memory-dialog" aria-label="上次执行的任务记忆">
         <header><strong>上次执行的任务记忆</strong><button type="button" className="subtle-button" onClick={() => memoryDialog.current?.close()} aria-label="关闭任务记忆">关闭</button></header>

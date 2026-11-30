@@ -8,7 +8,9 @@ import copy
 import hashlib
 import json
 import re
+from html import escape
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
@@ -28,29 +30,118 @@ def is_composer_task(job):
 
 
 class _ArticleText(HTMLParser):
-    """Read prose from an editor's HTML draft. Never execute or fetch its contents."""
+    """Recover readable Markdown from an editor's HTML draft without executing it."""
+    _HEADINGS = {f"h{level}": "#" * level + " " for level in range(1, 7)}
+    _BLOCKS = {"p", "li", "figcaption", "tr", "br", "blockquote"} | _HEADINGS.keys()
+    _HIDDEN = {"script", "style", "svg", "button", "template", "pre"}
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
-        self.in_article = self.hidden = 0
+        self.line = []
+        self.heading = ""
+        self.in_article = 0
+        self.has_complete_article = False
+        self.hidden = []
+        self.link = None
+        self.figures = []
+        self.description = None
+
+    @staticmethod
+    def _href(attrs):
+        href = next((value for name, value in attrs if name == "href"), None)
+        if not href or re.search(r"[\s\\<>\x00-\x1f\x7f]", href):
+            return None
+        try:
+            url = urlsplit(href)
+            if (url.scheme in {"http", "https"} and url.hostname
+                    and url.username is None and url.password is None):
+                return href
+        except ValueError:
+            pass
+        return None
+
+    def _finish_link(self):
+        if self.link is None:
+            return
+        start, href = self.link
+        self.link = None
+        label = "".join(self.line[start:])
+        if label.strip():
+            leading = label[:len(label) - len(label.lstrip())]
+            trailing = label[len(label.rstrip()):]
+            self.line[start:] = [f"{leading}[{label.strip()}](<{href}>){trailing}"]
+
+    def _finish_block(self):
+        self._finish_link()
+        if text := "".join(self.line).strip():
+            self.parts.append(self.heading + text)
+        self.line.clear()
+        self.heading = ""
 
     def handle_starttag(self, tag, attrs):
+        if tag in self._HIDDEN:
+            self.hidden.append(tag)
+            return
+        if self.hidden:
+            if (tag == "desc" and self.hidden == ["svg"] and self.figures
+                    and not self.figures[-1] and self.description is None):
+                self.description = []
+            return
         if tag == "article":
             self.in_article += 1
-        if tag in {"script", "style", "svg", "button"}:
-            self.hidden += 1
-        if tag in {"p", "h1", "h2", "h3", "li", "figcaption", "tr", "br"}:
-            self.parts.append("\n")
+        elif self.in_article and tag == "figure":
+            self._finish_block()
+            self.figures.append(None)
+        elif self.in_article and tag in self._BLOCKS:
+            self._finish_block()
+            self.heading = self._HEADINGS.get(tag, "")
+        elif self.in_article and tag == "a":
+            self._finish_link()
+            if href := self._href(attrs):
+                self.link = len(self.line), href
 
     def handle_endtag(self, tag):
+        if self.hidden:
+            if self.hidden == ["svg"] and self.description is not None:
+                if tag == "desc":
+                    self.figures[-1] = "".join(self.description).strip()
+                    self.description = None
+                elif tag == "svg":
+                    self.description = None
+            if tag == self.hidden[-1]:
+                self.hidden.pop()
+            return
+        if not self.in_article:
+            return
         if tag == "article":
-            self.in_article = max(0, self.in_article - 1)
-        if tag in {"script", "style", "svg", "button"}:
-            self.hidden = max(0, self.hidden - 1)
+            self._finish_block()
+            self.in_article -= 1
+            self.has_complete_article = self.in_article == 0
+        elif tag == "figure" and self.figures:
+            self._finish_block()
+            if description := self.figures.pop():
+                self.parts.append("读图说明：" + description)
+        elif tag in self._BLOCKS:
+            self._finish_block()
+        elif tag == "a":
+            self._finish_link()
 
     def handle_data(self, data):
-        if self.in_article and not self.hidden:
-            self.parts.append(data)
+        if not self.in_article:
+            return
+        text = re.sub(r"[ \t\n\r\f]+", " ", escape(data, quote=False))
+        # Prose that resembles Markdown remains literal, including image syntax.
+        text = re.sub(r"([\\\[\]`!])", r"\\\1", text)
+        if self.description is not None and self.hidden == ["svg"]:
+            self.description.append(text)
+        elif not self.hidden:
+            self.line.append(text)
+
+    def markdown(self):
+        self.close()
+        self._finish_block()
+        return "\n\n".join(self.parts)
 
 
 def saved_drafts(job):
@@ -72,14 +163,19 @@ def saved_drafts(job):
             continue
         # A reviewer may return a fenced publishable article plus scripts for export.
         # Quote its readable article, keeping the digest of the original step receipt.
+        content_format = {}
         html = re.search(r"```html\s+(.*?)```", text, re.I | re.S)
         if html and re.search(r"<article\b", html[1], re.I):
             reader = _ArticleText()
             reader.feed(html[1])
-            text = "\n".join(line.strip() for line in "".join(reader.parts).splitlines() if line.strip()) or text
+            text = reader.markdown()
+            if not text:
+                continue
+            if reader.has_complete_article:
+                content_format["content_format"] = "article_markdown"
         drafts.append({"step_id": step.get("id"), "member_id": step.get("member_id"),
                        "source_sha256": digest, "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
-                       "content": text})
+                       "content": text, **content_format})
     if not delivery and job.get("group_delivery_mode") == "discussion":
         for message in messages:
             text = message.get("content")
@@ -118,7 +214,9 @@ def bind_revision_source(jobs, job):
         if not room_predecessor(parent, job) or not has_revision_draft(parent):
             raise HTTPException(422, "这份底稿不属于当前群聊或没有可读取的正文。请从原稿所在的一轮选择。")
         return
-    explicit_rework = re.search(r"\b(?:rework|revise|rewrite)\b|返工|改稿|重新排版|(?:修改|重写)(?:这|原|上|前|一下).{0,8}(?:稿|文)", job["prompt"], re.I)
+    from .coordination_visual import display_only_revision
+    visibility_repair = display_only_revision(job["prompt"])
+    explicit_rework = visibility_repair or re.search(r"\b(?:rework|revise|rewrite)\b|返工|改稿|重新排版|(?:修改|重写)(?:这|原|上|前|一下).{0,8}(?:稿|文)", job["prompt"], re.I)
     if job.get("attachment_ids") or job.get("snapshot_id"):
         return
     candidates = sorted((item for item in jobs.values() if room_predecessor(item, job)),
@@ -134,7 +232,10 @@ def bind_revision_source(jobs, job):
             break
     # Standalone requests with text to revise remain valid. An ungrounded short
     # follow-up needs the user to select a draft before authoring new material.
-    if explicit_rework and len(job["prompt"]) < 160 and "\n" not in job["prompt"] and ":" not in job["prompt"] and "：" not in job["prompt"]:
+    needs_existing_draft = visibility_repair or re.fullmatch(
+        r"(?:(?:please\s+)?(?:rework|revise|rewrite)(?:\s+(?:it|this|the\s+(?:article|draft)))?|(?:请)?(?:返工|改稿|重新排版))[ .!。！]*",
+        job["prompt"].strip(), re.I)
+    if needs_existing_draft:
         raise HTTPException(422, "没有找到可修改的群内底稿。请在原稿下选择「基于本轮修改」，或添加稿件。")
 
 

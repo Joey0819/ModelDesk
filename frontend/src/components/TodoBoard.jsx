@@ -113,7 +113,7 @@ function TodoCard({ task, project, room, busy, onEdit, onDragStart, onDragEnd, o
             <span className="todo-location-badge" title={project}>{project}</span>}
           {groupTitle && <span className="todo-location-sep" aria-hidden="true">/</span>}
           {groupTitle && (room && onOpenRoom ?
-            <button type="button" className="todo-location-badge todo-location-link" aria-label={`打开群聊：${groupTitle}`} title={groupTitle} onClick={(event) => { event.stopPropagation(); onOpenRoom(room); }}>{groupTitle}</button> :
+            <button type="button" className="todo-location-badge todo-location-link" aria-label={`打开群聊：${groupTitle}`} title={groupTitle} onClick={(event) => { event.stopPropagation(); onOpenRoom(room, task); }}>{groupTitle}</button> :
             <span className="todo-location-badge" title={groupTitle}>{groupTitle}</span>)}
         </span>
         {label && <span className="todo-source-badge">{label}</span>}
@@ -238,7 +238,7 @@ function TaskModal({ task, projects, rooms, onClose, onSave, onArchive, onStopFl
               </select>}
             </TaskLocationField>
             <TaskLocationField label="群聊" name={selectedRoom?.title || (fields.room_id ? '未知群聊' : '无群聊')} inputId="todo-room" dirty={dirty}
-              onVisit={!isNew && fields.room_id && onOpenRoom ? () => submit(() => onOpenRoom({ id: fields.room_id, project_id: fields.project_id || null })) : null}>
+              onVisit={!isNew && fields.room_id && onOpenRoom ? () => submit(() => onOpenRoom({ id: fields.room_id, project_id: fields.project_id || null }, task)) : null}>
               {!synced && <select id="todo-room" value={fields.room_id || ''} onChange={(event) => handleChange('room_id', event.target.value || null)}>
                 <option value="">无群聊</option>
                 {fields.room_id && !selectedRoom && <option value={fields.room_id}>未知群聊</option>}
@@ -419,9 +419,9 @@ export default function TodoBoard({
     }
   };
 
-  const openContext = async (action, target) => {
+  const openContext = async (action, ...args) => {
     setError('');
-    try { await action(target); } catch (failure) { setError(failure.message); }
+    try { await action(...args); } catch (failure) { setError(failure.message); }
   };
 
   const startEdit = (task) => {
@@ -631,7 +631,7 @@ export default function TodoBoard({
                         onReassign={REMOTE_CLIENT ? null : (card) => runMutation(() => todoApi.reassignFleetTask(card.external_source.task_id), { message: `${card.title} 已重新派发` })}
                         onOpenResult={onOpenResult && ((card) => openContext(onOpenResult, card))}
                         onOpenProject={onOpenProject && ((id) => openContext(onOpenProject, id))}
-                        onOpenRoom={onOpenRoom && ((room) => openContext(onOpenRoom, room))} />
+                        onOpenRoom={onOpenRoom && ((room, card) => openContext(onOpenRoom, room, card))} />
                     </div>
                   ))}
                   {target && !target.beforeId && <div className="todo-drop-end" aria-hidden="true" />}

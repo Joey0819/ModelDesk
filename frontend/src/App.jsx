@@ -465,7 +465,7 @@ function ModelDeskWorkspace() {
   const lastLog = [...(job?.events || [])].reverse().find((e) => e.type === 'log')?.text;
   const openAgentSettings = (section = 'agents') => { artifactRequest.current += 1; setArtifactJob(null); setAgentSettingsSection(section); openWorkspace('agents'); setMobileArtifactsOpen(false); };
   const openGroups = () => { artifactRequest.current += 1; setArtifactJob(null); setGroupTarget(null); openWorkspace('groups'); setMobileArtifactsOpen(false); };
-  const openGroupRoom = (projectId, roomId, initialJob = null) => {
+  const openGroupRoom = (projectId, roomId, initialJob = null, focusMessage = false) => {
     const targetProjectId = projectId || null;
     if (!initialJob && groupsView && targetProjectId === activeProjectId && roomId === activeGroupRoomId) {
       setSidebarOpen(false);
@@ -475,7 +475,7 @@ function ModelDeskWorkspace() {
     if (roomId) localStorage.setItem(groupScopeKey(targetProjectId), JSON.stringify({ roomId }));
     artifactRequest.current += 1;
     setArtifactJob(null);
-    setGroupTarget({ projectId: targetProjectId, roomId, initialJob, navigationId: ++groupNavigation.current });
+    setGroupTarget({ projectId: targetProjectId, roomId, initialJob, focusMessage, navigationId: ++groupNavigation.current });
     openWorkspace('groups');
     setMobileArtifactsOpen(false);
   };
@@ -496,12 +496,17 @@ function ModelDeskWorkspace() {
     setTodoRoomCatalog((current) => ({ ...current, loading: true, error: '' }));
     setTodoCatalogRevision((current) => current + 1);
   };
-  const openTodoRoom = async ({ id, project_id }) => {
+  const openTodoRoom = async ({ id, project_id }, card) => {
     const request = ++artifactRequest.current;
-    const room = await groupApi.get(id, project_id);
+    const source = card?.external_source;
+    const jobId = source?.platform === 'workbench' && source.task_id;
+    const [room, job] = await Promise.all([groupApi.get(id, project_id), jobId ? workbenchApi.getJob(jobId) : null]);
     if (room.id !== id || (room.project_id || null) !== (project_id || null)) throw new Error('群聊与所选项目不一致。请重新读取群聊列表。');
+    if (jobId && (job?.id !== jobId || job.group_room_id !== room.id || (job.project_id || null) !== (room.project_id || null))) {
+      throw new Error('这条任务记录与卡片的项目群不一致，请刷新看板后重试。');
+    }
     if (request !== artifactRequest.current) return;
-    openGroupRoom(room.project_id, room.id);
+    openGroupRoom(room.project_id, room.id, job ? hydrateJob(job) : null, Boolean(job));
   };
   const openTodoProject = async (projectId) => {
     const request = ++artifactRequest.current;
@@ -732,7 +737,7 @@ function ModelDeskWorkspace() {
           <button type="button" className="subtle-button" onClick={() => setCommandPaletteOpen(true)} title="打开快捷命令面板 (⌘K)"><Icon name="search" size={14} />快捷跳转 ⌘K</button>
         </div>
       )}
-      <ProjectHub showProjectBar={!todoView} onOpenTodo={openProjectTodo} status={status} onOpenFeishu={() => openAgentSettings('feishu')} onOpenAutonomyTask={openAutonomyTask} jobs={jobs} attachmentIds={(groupsView ? groupContext : context).attachment_ids} onAttachmentIds={(ids) => (groupsView ? setGroupContext : setContext)((previous) => ({ ...previous, attachment_ids: ids }))} includeShared={(groupsView ? groupContext : context).include_project_assets} onIncludeShared={(enabled) => (groupsView ? setGroupContext : setContext)((previous) => ({ ...previous, include_project_assets: enabled }))} onOpenJob={selectJob} onOpenReview={(id) => openProjects({ project_id: id })} /><div className={`workspace-shell ${artifactsOpen && previewJob ? 'artifacts-visible' : ''} ${previewJob && artifactsOpen && mobileArtifactsOpen ? 'mobile-artifacts-open' : ''}`} style={{ '--artifact-width': `${artifactWidth}px` }}><>{agentsView ? <AgentSettings key={`${activeProjectId || "unassigned"}:${agentSettingsSection}`} initialSection={agentSettingsSection} status={status} models={models} onOpenNavigation={openNavigation} onOpenGroups={openGroups} onOpenGroupRoom={openGroupRoom} onStartGroup={openGroupWithTeam} onOpenFeishuTodo={openFeishuTodo} onOpenLibrary={() => openPlatform("agents")} onRefresh={refresh} /> : groupsView ? <GroupWorkspace onOpenTodo={openRoomTodo} onOpenAgentSettings={openAgentSettings} key={`${activeProjectId || "unassigned"}:${scopedGroupTarget?.navigationId || "saved"}`} initialRoomId={scopedGroupTarget?.roomId} initialJob={scopedGroupTarget?.initialJob} initialTeam={scopedGroupTarget?.initialTeam} renderIntegration={(props) => hostIsMacos(status) ? (REMOTE_CLIENT ? <p className="group-remote-muse-note">Muse 原生窗口操作请在{machineShort(status)}完成。项目讨论与 Agent 任务可在此继续。</p> : <MuseDesktopPanel key={`${props.projectId || "unassigned"}:${props.roomId}`} {...props} />) : <p className="group-remote-muse-note">Muse 原生窗口操作仅在 Mac 上可用；当前主机不是 Mac。项目讨论与 Agent 任务可在此继续。</p>} status={status} models={models} context={groupContext} onContextChange={setGroupContext} onOpenNavigation={openNavigation} onOpenProjects={() => openProjects({ project_id: activeProjectId })} onOpenArtifacts={showMissionArtifact} onClearArtifacts={clearMissionArtifact} artifactsVisible={previewVisible} onCloseArtifacts={closeArtifacts} onResultShortcutChange={registerGroupResultShortcut} onToggleArtifacts={toggleArtifacts} /> : missionView ? <MissionWorkspace key={activeProjectId || 'unassigned'} status={status} models={models} onModelsChange={setModels} context={context} onContextChange={setContext} jobs={scopedJobs} onOpenNavigation={openNavigation} onOpenProjects={() => openProjects({ project_id: activeProjectId })} onOpenArtifacts={showMissionArtifact} onClearArtifacts={clearMissionArtifact} artifactsVisible={previewVisible} onCloseArtifacts={closeArtifacts} onResultShortcutChange={registerGroupResultShortcut} onToggleArtifacts={toggleArtifacts} /> : todoView ? <TodoBoard
+      <ProjectHub showProjectBar={!todoView} onOpenTodo={openProjectTodo} status={status} onOpenFeishu={() => openAgentSettings('feishu')} onOpenAutonomyTask={openAutonomyTask} jobs={jobs} attachmentIds={(groupsView ? groupContext : context).attachment_ids} onAttachmentIds={(ids) => (groupsView ? setGroupContext : setContext)((previous) => ({ ...previous, attachment_ids: ids }))} includeShared={(groupsView ? groupContext : context).include_project_assets} onIncludeShared={(enabled) => (groupsView ? setGroupContext : setContext)((previous) => ({ ...previous, include_project_assets: enabled }))} onOpenJob={selectJob} onOpenReview={(id) => openProjects({ project_id: id })} /><div className={`workspace-shell ${artifactsOpen && previewJob ? 'artifacts-visible' : ''} ${previewJob && artifactsOpen && mobileArtifactsOpen ? 'mobile-artifacts-open' : ''}`} style={{ '--artifact-width': `${artifactWidth}px` }}><>{agentsView ? <AgentSettings key={`${activeProjectId || "unassigned"}:${agentSettingsSection}`} initialSection={agentSettingsSection} status={status} models={models} onOpenNavigation={openNavigation} onOpenGroups={openGroups} onOpenGroupRoom={openGroupRoom} onStartGroup={openGroupWithTeam} onOpenFeishuTodo={openFeishuTodo} onOpenLibrary={() => openPlatform("agents")} onRefresh={refresh} /> : groupsView ? <GroupWorkspace onOpenTodo={openRoomTodo} onOpenAgentSettings={openAgentSettings} key={`${activeProjectId || "unassigned"}:${scopedGroupTarget?.navigationId || "saved"}`} initialRoomId={scopedGroupTarget?.roomId} initialJob={scopedGroupTarget?.initialJob} focusMessage={scopedGroupTarget?.focusMessage} initialTeam={scopedGroupTarget?.initialTeam} renderIntegration={(props) => hostIsMacos(status) ? (REMOTE_CLIENT ? <p className="group-remote-muse-note">Muse 原生窗口操作请在{machineShort(status)}完成。项目讨论与 Agent 任务可在此继续。</p> : <MuseDesktopPanel key={`${props.projectId || "unassigned"}:${props.roomId}`} {...props} />) : <p className="group-remote-muse-note">Muse 原生窗口操作仅在 Mac 上可用；当前主机不是 Mac。项目讨论与 Agent 任务可在此继续。</p>} status={status} models={models} context={groupContext} onContextChange={setGroupContext} onOpenNavigation={openNavigation} onOpenProjects={() => openProjects({ project_id: activeProjectId })} onOpenArtifacts={showMissionArtifact} onClearArtifacts={clearMissionArtifact} artifactsVisible={previewVisible} onCloseArtifacts={closeArtifacts} onResultShortcutChange={registerGroupResultShortcut} onToggleArtifacts={toggleArtifacts} /> : missionView ? <MissionWorkspace key={activeProjectId || 'unassigned'} status={status} models={models} onModelsChange={setModels} context={context} onContextChange={setContext} jobs={scopedJobs} onOpenNavigation={openNavigation} onOpenProjects={() => openProjects({ project_id: activeProjectId })} onOpenArtifacts={showMissionArtifact} onClearArtifacts={clearMissionArtifact} artifactsVisible={previewVisible} onCloseArtifacts={closeArtifacts} onResultShortcutChange={registerGroupResultShortcut} onToggleArtifacts={toggleArtifacts} /> : todoView ? <TodoBoard
         projects={projectHub.projects}
         rooms={todoRoomCatalog.rooms}
         roomsLoading={todoRoomCatalog.loading}

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,17 +18,25 @@ from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
-from backend import groups, projects, todo_board, workbench
+from backend import attachments, groups, projects, todo_board, workbench
 from backend.harness.models import TeamRequest
 from backend.harness.teams import TeamStore
 
 
-def checkpoint(room, prompt, status, *, feishu=False):
-    stamp = workbench.now()
+DESTINATIONS = (
+    ("产品手册", "handbook-signoff.md", "手册组已核对第三页的引用。"),
+    ("营销网站", "launch-calendar.md", "网站组已确认周五的上线时间。"),
+)
+
+
+def checkpoint(room, prompt, status, *, feishu=False, reply=None, stamp=None):
+    stamp = stamp or workbench.now()
     job = {"id": str(uuid4()), "project_id": room["project_id"], "group_room_id": room["id"], "conversation_id": room["id"],
            "mode": "group", "status": status, "prompt": prompt, "created_at": stamp, "updated_at": stamp, "events": [], "models": []}
     if feishu:
         job["external_source"] = {"platform": "feishu", "app_id": "fixture-app", "chat_id": "fixture-chat", "message_id": "fixture-message"}
+    if reply:
+        job["result"] = {"messages": [{"member_id": "writer", "model": "fixture-writer", "round": 1, "content": reply}]}
     workbench.manager.jobs[job["id"]] = job
     workbench.manager.save(job)
     return job
@@ -35,6 +44,7 @@ def checkpoint(room, prompt, status, *, feishu=False):
 
 def fixture(directory):
     projects.store = projects.ProjectStore(directory / "projects")
+    attachments.store = attachments.AssetStore(directory / "assets")
     groups.store = groups.RoomStore(directory / "rooms")
     workbench.manager = workbench.JobManager(directory / "jobs")
     todo_board.BOARD_FILE = directory / "board.json"
@@ -42,8 +52,11 @@ def fixture(directory):
     workbench.manager._todo_sync_enabled = True
     teams = TeamStore(directory / "teams")
     rooms = []
-    for name in ("产品手册", "营销网站"):
-        project = projects.store.register(name)
+    for name, filename, reply in DESTINATIONS:
+        root = directory / name
+        root.mkdir()
+        (root / filename).write_text(reply, encoding="utf-8")
+        project = projects.store.register(name, str(root))
         team = teams.put(TeamRequest(name="编辑团队", project_id=project["id"], members=[
             {"id": "writer", "name": "作者", "model": "fixture-writer", "required": True, "expected_output": "一份可发布的初稿"},
             {"id": "editor", "name": "审稿人", "model": "fixture-editor", "after_member_ids": ["writer"], "expected_output": "逐条核对引用来源"},
@@ -51,8 +64,8 @@ def fixture(directory):
         for title in ("编辑组", "排版组"):
             rooms.append(groups.store.create(groups.RoomRequest(project_id=project["id"], team_id=team["id"], title=title), teams))
     runs = [
-        checkpoint(rooms[0], "复核产品手册的引用来源", "running"),
-        checkpoint(rooms[2], "整理官网更新说明", "complete"),
+        checkpoint(rooms[0], "复核产品手册的引用来源", "running", reply=DESTINATIONS[0][2]),
+        checkpoint(rooms[2], "整理官网更新说明", "complete", reply=DESTINATIONS[1][2]),
     ]
 
     app = FastAPI()
@@ -62,6 +75,8 @@ def fixture(directory):
         ("/api/groups/catalog", groups.room_catalog), ("/api/groups", groups.list_rooms),
         ("/api/groups/{identifier}", groups.get_room), ("/api/groups/{identifier}/messages", groups.list_messages),
         ("/api/workbench/projects", projects.list_projects), ("/api/workbench/jobs", workbench.list_jobs),
+        ("/api/workbench/projects/{project_id}", projects.project_detail),
+        ("/api/workbench/projects/{project_id}/assets", projects.list_assets),
         ("/api/workbench/jobs/{job_id}", workbench.get_job),
     ]:
         app.add_api_route(path, handler)
@@ -88,6 +103,58 @@ def fixture(directory):
 
     app.mount("/", StaticFiles(directory=ROOT / "frontend/dist", html=True), name="workbench")
     return app, rooms, runs
+
+
+def seed_later_turns(rooms, runs):
+    # In the first room the original task is older than the 20-turn history page.
+    for room, job, count in zip(rooms[::2], runs, (20, 1)):
+        start = datetime.fromisoformat(job["created_at"])
+        for index in range(1, count + 1):
+            checkpoint(room, f"后续任务 {index}", "complete", stamp=(start + timedelta(minutes=index)).isoformat())
+
+
+def check_ownership(page, rooms, runs, screenshots=None):
+    nav = page.get_by_role("navigation", name="核心工作台切换")
+    writes = []
+    def observe(request):
+        if "/api/" in request.url and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            writes.append((request.method, request.url))
+    page.on("request", observe)
+    try:
+        for index, (project, filename, reply) in enumerate(DESTINATIONS):
+            other = 1 - index
+            room, other_room = rooms[index * 2], rooms[other * 2]
+            job = runs[index]
+            assert room["title"] == other_room["title"] == "编辑组"
+            for destination in ("project", "room"):
+                nav.get_by_role("button", name="项目群聊", exact=True).click()
+                page.get_by_label("选择共享项目", exact=True).select_option(other_room["project_id"])
+                page.get_by_label("打开项目群聊", exact=True).select_option(other_room["id"])
+                nav.get_by_role("button", name="任务看板", exact=True).click()
+                page.get_by_label("搜索任务", exact=True).fill(job["prompt"])
+                page.get_by_role("button", name=job["prompt"], exact=True).click()
+                editor = page.get_by_role("dialog", name="编辑任务")
+                if destination == "project":
+                    editor.get_by_role("button", name=f"进入项目：{project}", exact=True).click()
+                    hub = page.get_by_role("dialog", name="项目资料与历史")
+                    files = hub.get_by_role("region", name="本地项目文件").get_by_role("listitem")
+                    expect(files).to_have_text([filename])
+                    if screenshots:
+                        hub.screenshot(path=screenshots / f"{index + 1}-project.png", scale="css")
+                    hub.get_by_role("button", name="关闭项目资料").click()
+                else:
+                    editor.get_by_role("button", name="进入群聊：编辑组", exact=True).click()
+                    expect(page.get_by_label("打开项目群聊", exact=True)).to_have_value(room["id"])
+                    turn = page.locator(f'[data-group-job="{job["id"]}"]')
+                    expect(turn).to_be_focused()
+                    expect(turn.locator(".group-user-message")).to_be_in_viewport()
+                    expect(turn.locator(".group-member-message .markdown")).to_have_text(reply)
+                    expect(page.locator(".group-member-message .markdown").get_by_text(DESTINATIONS[other][2], exact=True)).to_have_count(0)
+                    if screenshots:
+                        turn.screenshot(path=screenshots / f"{index + 1}-group.png", scale="css")
+        assert not writes, writes
+    finally:
+        page.remove_listener("request", observe)
 
 
 def exercise(origin, rooms, runs, screenshots):
@@ -174,6 +241,9 @@ def exercise(origin, rooms, runs, screenshots):
         page.route(origin + "/api/groups/" + second["id"] + "?*", lambda route: route.fulfill(status=503, json={"detail": "群聊暂时不可用"}), times=1)
         enter_room.click()
         expect(editor.get_by_role("alert")).to_contain_text("群聊暂时不可用")
+        page.route(origin + "/api/workbench/jobs/" + runs[1]["id"], lambda route: route.fulfill(json={**runs[0], "id": runs[1]["id"]}), times=1)
+        enter_room.click()
+        expect(editor.get_by_role("alert")).to_contain_text("与卡片的项目群不一致")
         enter_room.click()
         expect(page.get_by_label("打开项目群聊", exact=True)).to_have_value(second["id"])
         expect(page.get_by_label("选择共享项目", exact=True)).to_have_value(second["project_id"])
@@ -299,6 +369,8 @@ def exercise(origin, rooms, runs, screenshots):
         editor.get_by_role("button", name="归档卡片").click()
         expect(bot_card).to_have_count(0)
         assert bot["status"] == "complete"
+        seed_later_turns(rooms, runs)
+        check_ownership(page, rooms, runs, screenshots)
         assert not errors, errors
         context.close()
         browser.close()

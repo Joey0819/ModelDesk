@@ -318,7 +318,7 @@ function GroupHeader({ rooms, roomId, roomTitle, selectRoom, onOpenNavigation, w
   </header>;
 }
 
-function GroupRoom({ roomId, projectId, initialJob, header, onOpenTodo, status, models, context, onContextChange, onOpenArtifacts, onClearArtifacts, onCloseArtifacts, artifactsVisible, onResultShortcutChange, onOpenProjects, onOpenAgentSettings, renderIntegration, focusHistory, onToggleFocusHistory }) {
+function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpenTodo, status, models, context, onContextChange, onOpenArtifacts, onClearArtifacts, onCloseArtifacts, artifactsVisible, onResultShortcutChange, onOpenProjects, onOpenAgentSettings, renderIntegration, focusHistory, onToggleFocusHistory }) {
   const machine = machineInfo(status);
   const { assets, transfers, activeProject } = useProjects();
   const [workMode, setWorkMode] = useState(() => { const value = localStorage.getItem(`modeldesk.group.mode.${projectId || 'none'}.${roomId}`); return !initialJob && ['code', 'review'].includes(value) ? value : 'discussion'; });
@@ -362,13 +362,13 @@ function GroupRoom({ roomId, projectId, initialJob, header, onOpenTodo, status, 
   const [feishuError, setFeishuError] = useState('');
   const [feishuOpen, setFeishuOpen] = useState(false);
   const feishuRequest = useRef(null);
-  const [routineLocation, setRoutineLocation] = useState(null);
+  const [turnLocation, setTurnLocation] = useState(focusMessage ? initialJob?.id : null);
   const [cursorPosition, setCursorPosition] = useState(null);
   const [suggestionIndex, setSuggestionIndex] = useState(0);
   const [dismissedTriggerKey, setDismissedTriggerKey] = useState('');
   const composerInputRef = useRef(null);
   const pendingHarnessJobRef = useRef(null);
-  const initialResultRevealRef = useRef(Boolean(initialJob));
+  const initialResultRevealRef = useRef(Boolean(initialJob) && !focusMessage);
   const explicitPreview = useRef(null);
   const resultShortcut = useRef(null);
   const museMonitoring = museTasks.some((task) => task.monitoring);
@@ -442,7 +442,7 @@ function GroupRoom({ roomId, projectId, initialJob, header, onOpenTodo, status, 
   const roomState = useGroupRoom(projectId, roomId, initialJob);
   const attachmentRef = useRef(null);
   const timelineRef = useRef(null);
-  const nearBottom = useRef(true);
+  const nearBottom = useRef(!(focusMessage && initialJob));
   const olderPosition = useRef(null);
   const { room, jobs, activeJob, loading, busy, error, accepted, submission, submissionError, acknowledge } = roomState;
   const [appliedReceipt, setAppliedReceipt] = useState(null);
@@ -674,22 +674,22 @@ function GroupRoom({ roomId, projectId, initialJob, header, onOpenTodo, status, 
     else if (nearBottom.current) element.scrollTop = element.scrollHeight;
   }, [jobs, museTasks, agentTasks, workMode]);
   useEffect(() => {
-    if (!routineLocation || loading || workMode !== 'discussion') return;
+    if (!turnLocation || loading || workMode !== 'discussion') return;
     const frame = requestAnimationFrame(() => {
-      const turn = timelineRef.current?.querySelector(`[data-group-job="${CSS.escape(routineLocation)}"]`);
+      const turn = timelineRef.current?.querySelector(`[data-group-job="${CSS.escape(turnLocation)}"]`);
       if (!turn) return;
       turn.scrollIntoView({ block: 'start' });
       turn.focus({ preventScroll: true });
-      setRoutineLocation(null);
+      setTurnLocation(null);
     });
     return () => cancelAnimationFrame(frame);
-  }, [routineLocation, jobs, loading, workMode, timelineFilter]);
+  }, [turnLocation, jobs, loading, workMode, timelineFilter]);
 
   const openRoutineJob = (job) => {
     roomState.includeJob(job);
     setTimelineFilter('all');
     setWorkMode('discussion');
-    setRoutineLocation(job.id);
+    setTurnLocation(job.id);
   };
 
   const prepareMuseDraft = useCallback((text, sourceJob = null) => {
@@ -1250,7 +1250,7 @@ function GroupRoom({ roomId, projectId, initialJob, header, onOpenTodo, status, 
   </>;
 }
 
-export default function GroupWorkspace({ initialRoomId, initialTeam, initialJob, renderIntegration, status, models, context, onContextChange, onOpenNavigation, onOpenTodo, onOpenProjects, onOpenAgentSettings, onOpenArtifacts, onClearArtifacts, onCloseArtifacts, onResultShortcutChange, artifactsVisible = false }) {
+export default function GroupWorkspace({ initialRoomId, initialTeam, initialJob, focusMessage, renderIntegration, status, models, context, onContextChange, onOpenNavigation, onOpenTodo, onOpenProjects, onOpenAgentSettings, onOpenArtifacts, onClearArtifacts, onCloseArtifacts, onResultShortcutChange, artifactsVisible = false }) {
   const { activeProjectId, activeProject } = useProjects();
   const initialProjectTeam = initialTeam?.id && (initialTeam.project_id || null) === activeProjectId ? initialTeam : null;
   const [roomId, setRoomId] = useState(() => initialProjectTeam ? null : initialRoomId || readGroupSelection(localStorage, activeProjectId));
@@ -1319,7 +1319,7 @@ export default function GroupWorkspace({ initialRoomId, initialTeam, initialJob,
   const selectedRoom = rooms.find((room) => room.id === roomId);
   const header = { rooms, roomTitle: selectedRoom?.title, selectRoom, onOpenNavigation, error, refresh };
   return <main className={`workspace group-workspace ${focusHistory ? 'group-focus-mode' : ''}`}>
-    {roomId ? <GroupRoom onOpenTodo={onOpenTodo} key={`${activeProjectId || 'unassigned'}:${roomId}:${initialJob?.group_room_id === roomId ? initialJob.id : ''}`} header={header} initialJob={initialJob?.group_room_id === roomId && (initialJob.project_id || null) === (activeProjectId || null) ? initialJob : null} roomId={roomId} projectId={activeProjectId} status={status} models={models} onOpenAgentSettings={onOpenAgentSettings} context={context} onContextChange={onContextChange} onOpenArtifacts={onOpenArtifacts} onClearArtifacts={onClearArtifacts} onCloseArtifacts={onCloseArtifacts} onResultShortcutChange={onResultShortcutChange} artifactsVisible={artifactsVisible} onOpenProjects={onOpenProjects} renderIntegration={renderIntegration} focusHistory={focusHistory} onToggleFocusHistory={toggleFocusHistory} /> : <>
+    {roomId ? <GroupRoom onOpenTodo={onOpenTodo} key={`${activeProjectId || 'unassigned'}:${roomId}:${initialJob?.group_room_id === roomId ? initialJob.id : ''}`} header={header} focusMessage={focusMessage} initialJob={initialJob?.group_room_id === roomId && (initialJob.project_id || null) === (activeProjectId || null) ? initialJob : null} roomId={roomId} projectId={activeProjectId} status={status} models={models} onOpenAgentSettings={onOpenAgentSettings} context={context} onContextChange={onContextChange} onOpenArtifacts={onOpenArtifacts} onClearArtifacts={onClearArtifacts} onCloseArtifacts={onCloseArtifacts} onResultShortcutChange={onResultShortcutChange} artifactsVisible={artifactsVisible} onOpenProjects={onOpenProjects} renderIntegration={renderIntegration} focusHistory={focusHistory} onToggleFocusHistory={toggleFocusHistory} /> : <>
       <GroupHeader {...header} onOpenFeishuSettings={!REMOTE_CLIENT && onOpenAgentSettings ? () => onOpenAgentSettings('feishu') : undefined} />
       {error && <div className="error-banner" role="alert">{error}<button type="button" className="subtle-button" onClick={refresh}>重试</button></div>}
       <div className="group-create-scroll">

@@ -43,6 +43,12 @@
 .project-assets-toolbar > span { color: #92a0b3; font-size: 11px; }
 .project-assets-explanation { font-size: 11px; line-height: 1.9; color: #8595ac; }
 .project-assets-list { display: grid; gap: 9px; margin-top: 16px; }
+.project-directory-files { margin: 16px 0 6px; }
+.project-directory-files header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.project-directory-files header strong { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; }
+.project-directory-files header span, .project-directory-files p { color: var(--muted); font-size: 12px; }
+.project-directory-files ul { list-style: none; padding: 4px 12px; margin: 8px 0; max-height: 14rem; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.project-directory-files li { padding: 5px 0; overflow-wrap: anywhere; font-size: 13px; }
 .project-assets-list article { display: flex; align-items: center; gap: 13px; padding: 13px; border: 1px solid #e3e7ef; border-radius: 7px; }
 .asset-preview-button { width: 50px; height: 50px; border: 0; border-radius: 5px; background: #f1f4fa; color: #91a2b9; flex: 0 0 auto; padding: 0; overflow: hidden; }
 .asset-preview-button img { width: 100%; height: 100%; object-fit: cover; }

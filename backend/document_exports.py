@@ -32,7 +32,7 @@ LAYOUTS = {
 }
 MAX_CONTENT = 200_000
 MAX_RENDER_BYTES = 80_000_000
-_pdf_slots = asyncio.Semaphore(2)
+_browser_slots = asyncio.Semaphore(2)
 
 
 def _parser():
@@ -141,7 +141,7 @@ def prepare_document(job, artifact_id, include_video=False):
         document.content = delivery_media._portable_markdown(content, entries, delivery.get("media_reuse_origins"))
     restoration = ((job.get("result") or {}).get("delivery") or {}).get("restoration")
     document.tokens = _body_tokens(document.content, document.title,
-                                   restored_article=document.is_final_delivery and bool(restoration))
+                                   restored_article=document.is_final_delivery and bool(restoration or job.get("group_revision_source_id")))
     for block in document.tokens:
         for token in block.children or []:
             if token.type == "image" and token.attrGet("src") not in document.images:
@@ -388,7 +388,7 @@ def docx_document(document, layout="report"):
 async def pdf_document(document, layout="report"):
     from playwright.async_api import async_playwright, Error as PlaywrightError
     markup = html_document(document, layout)
-    async with _pdf_slots:
+    async with _browser_slots:
         try:
             async with asyncio.timeout(90), async_playwright() as playwright:
                 browser = await playwright.chromium.launch()
@@ -410,6 +410,60 @@ async def pdf_document(document, layout="report"):
     if not output.startswith(b"%PDF-"):
         raise HTTPException(502, "PDF 渲染没有返回有效文件")
     return output
+
+
+async def check_offline_illustrations(markup, media):
+    """Open the saved HTML without a network and match decoded pictures to the job."""
+    from playwright.async_api import async_playwright, Error as PlaywrightError
+
+    expected = {item["sha256"] for item in media if item.get("kind") == "image"}
+    # The intercepted document gets a secure origin for Web Crypto. Every other
+    # request stays offline, including requests for other local resources.
+    address = "https://modeldesk.invalid/reader.html"
+    async with _browser_slots:
+        try:
+            async with asyncio.timeout(35), async_playwright() as playwright:
+                browser = await playwright.chromium.launch()
+                try:
+                    context = await browser.new_context(offline=True, java_script_enabled=False,
+                                                        service_workers="block", accept_downloads=False)
+                    await context.route("**/*", lambda route: route.fulfill(body=markup, content_type="text/html; charset=utf-8")
+                                        if route.request.url == address else route.abort())
+                    await context.route_web_socket("**/*", lambda socket: socket.close())
+                    page = await context.new_page()
+                    await page.goto(address, wait_until="load")
+                    evidence = await page.evaluate("""async () => {
+                        const main = document.querySelector('main');
+                        const images = [];
+                        for (const image of main?.querySelectorAll('img') || []) {
+                            if (!image.currentSrc.startsWith('data:image/')) return null;
+                            await image.decode();
+                            const encoded = image.currentSrc.slice(image.currentSrc.indexOf(',') + 1);
+                            const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(encoded)
+                                                               : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+                            const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+                            const sha256 = Array.from(digest, n => n.toString(16).padStart(2, '0')).join('');
+                            const box = image.getBoundingClientRect();
+                            images.push({sha256, width: image.naturalWidth, height: image.naturalHeight,
+                                         visible: box.width > 0 && box.height > 0});
+                        }
+                        const paragraphs = main?.querySelectorAll('p:not(.meta),li,td,blockquote,pre') || [];
+                        const bodyVisible = Array.from(paragraphs).some(p => p.innerText.trim() && p.getBoundingClientRect().height);
+                        return {body_visible: bodyVisible, images,
+                                missing_reference: !!main?.querySelector('span.notice')};
+                    }""")
+                finally:
+                    await browser.close()
+        except (PlaywrightError, TimeoutError, OSError):
+            return {"verified": False, "reason": "离线阅读检查未能完成"}
+    if not evidence:
+        return {"verified": False, "reason": "HTML 包含需要另行加载的图片"}
+    images = evidence["images"]
+    verified = (bool(expected) and evidence["body_visible"] and not evidence["missing_reference"]
+                and all(image["visible"] and image["width"] and image["height"] for image in images)
+                and {image["sha256"] for image in images} == expected)
+    return {"verified": verified, "body_visible": evidence["body_visible"], "images": images,
+            "reason": "已断网打开此 HTML，正文可见，所有原图均已解码并逐一核对 SHA-256" if verified else "离线正文或图片与任务原件未完全匹配"}
 
 
 async def document_capabilities():

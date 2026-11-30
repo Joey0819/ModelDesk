@@ -1286,6 +1286,8 @@ async def run(manager, job, *, continuing=False):
                     "仅部分画面支持全程动作要求时填 limited 或 unverified，met=false、goal_met=false；不能以免责声明配合通过结论。"
                     "不要把平台已取得的真实媒体说成缺失。"
                     "document_packaging.receipts 是平台使用本版本正文渲染、保存并回读的实际文件验收：verified=true 表示文件存在且字节校验通过。"
+                    "HTML 回执内的 offline_illustrations.verified=true 表示平台已在断网浏览器中打开该文件，确认正文可见，"
+                    "每张嵌入原图已解码、显示且 SHA-256 与本任务媒体一致；images 给出实测像素。请据此审核图文离线阅读要求。"
                     "文件存在、完整性和生成失败由平台的文件检查裁定。请审核正文、版式内容要求及实际执行；某格式已回读验证时，不能因正文是 Markdown 或编辑早先待查而判该文件缺失。"
                     "PDF 的实际页数见 pages。对于仍列在 requirements 的文件项，用回执确认已生成的文件；已配置文件的生成失败交给平台，不另判正文失败。"
                     "不要声称检查过未提供的文档外观。明确缺少的内容、格式要求或独立于文件存在性的验收问题仍须指出。"

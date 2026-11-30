@@ -311,6 +311,33 @@ class DocumentExportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.count("<h1>Reviewed article</h1>"), 1)
         self.assertIn("每周 AI 知识", page)
         self.assertIn("正文", page)
+        self.job["group_revision_source_id"] = str(uuid.uuid4())
+        del self.job["result"]["delivery"]["restoration"]
+        revised = html_document(self.source(), layout="article").decode()
+        self.assertEqual(revised.count("<h1>Reviewed article</h1>"), 1)
+        self.assertIn("每周 AI 知识", revised)
+
+    async def test_illustrated_html_receipt_compares_offline_pixels_with_owned_images(self):
+        from backend import document_delivery
+        from backend.document_exports import check_offline_illustrations
+
+        first, second = self.image(), self.image('WEBP')
+        delivery = self.job['result']['delivery']
+        delivery['content'] = f"正文\n\n![图一]({first['url']})\n\n## 第二节\n\n![图二]({second['url']})"
+        delivery['task_spec'] = {'documents': {'formats': ['html'], 'layout': 'article'}}
+        store = document_delivery.DocumentStore(Path(self.directory.name).resolve() / 'documents')
+        with patch.object(document_delivery, 'store', store):
+            checks = await document_delivery.prepare_delivery_documents(self.job, delivery)
+            self.assertTrue(checks[0]['met'], delivery['document_errors'])
+            receipt = document_delivery.document_review_evidence(delivery, checks)['receipts'][0]
+            _, raw = store.read(self.job, delivery['documents'][0]['id'])
+        offline = receipt['offline_illustrations']
+        self.assertTrue(offline['verified'], offline)
+        self.assertEqual(receipt['sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertEqual([(i['sha256'], i['width'], i['height']) for i in offline['images']],
+                         [(first['sha256'], 320, 160), (second['sha256'], 320, 160)])
+        missing = await check_offline_illustrations(raw, [first, dict(second, sha256='0' * 64)])
+        self.assertFalse(missing['verified'])
 
     def test_invalid_control_characters_are_an_explicit_export_error(self):
         self.job['result']['delivery']['content'] = 'valid' + chr(0) + 'invalid'

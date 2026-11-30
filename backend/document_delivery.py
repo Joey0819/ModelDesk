@@ -118,7 +118,7 @@ store = DocumentStore()
 
 async def prepare_delivery_documents(job, delivery):
     """Package an assembled version without replaying any model or native task."""
-    from .document_exports import render_document
+    from .document_exports import check_offline_illustrations, render_document
     from .workbench import public_error
     spec = delivery.get("task_spec", {}).get("documents", {"formats": [], "layout": "report"})
     delivery["documents"] = []
@@ -126,12 +126,19 @@ async def prepare_delivery_documents(job, delivery):
     snapshot = copy.deepcopy(job)
     snapshot["status"] = "complete"
     snapshot["result"] = {"delivery": copy.deepcopy(delivery)}
+
+    async def save_version(format):
+        rendered = await render_document(snapshot, "group:delivery", format, spec["layout"])
+        entry = await asyncio.to_thread(store.save, job, "group:delivery", rendered)
+        _, raw = await asyncio.to_thread(store.read, job, entry["id"])
+        media = delivery.get("media", [])
+        if format == "html" and any(item.get("kind") == "image" for item in media):
+            entry["offline_illustrations"] = await check_offline_illustrations(raw, media)
+        return entry
+
     for format in spec["formats"]:
         try:
-            rendered = await render_document(snapshot, "group:delivery", format, spec["layout"])
-            entry = await asyncio.to_thread(store.save, job, "group:delivery", rendered)
-            await asyncio.to_thread(store.read, job, entry["id"])
-            delivery["documents"].append(entry)
+            delivery["documents"].append(await save_version(format))
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -148,10 +155,7 @@ async def prepare_delivery_documents(job, delivery):
         delivery["documents"] = []
         for previous in completed:
             try:
-                rendered = await render_document(snapshot, "group:delivery", previous["format"], spec["layout"])
-                entry = await asyncio.to_thread(store.save, job, "group:delivery", rendered)
-                await asyncio.to_thread(store.read, job, entry["id"])
-                delivery["documents"].append(entry)
+                delivery["documents"].append(await save_version(previous["format"]))
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -169,6 +173,8 @@ def document_review_evidence(delivery, checks):
         item = {"format": format, "verified": check["met"], "reason": check["reason"]}
         if check["met"]:
             item.update({key: entries[format][key] for key in ("size", "sha256", "pages", "content_sha256")})
+            if "offline_illustrations" in entries[format]:
+                item["offline_illustrations"] = entries[format]["offline_illustrations"]
         receipts.append(item)
     return {"formats": spec.get("formats", []), "layout": spec.get("layout"), "receipts": receipts}
 

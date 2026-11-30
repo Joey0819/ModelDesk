@@ -5,6 +5,43 @@ import re
 from .coordination_visual import inline_image_ids, replace_preserved_refs
 
 
+def apply_review_edits(body, edits):
+    """Apply literal prose corrections to one saved version. Figures and links stay pinned."""
+    from markdown_it import MarkdownIt
+    if not isinstance(edits, list) or not 1 <= len(edits) <= 6:
+        raise ValueError("请提交 1 到 6 处具体的正文修订")
+    spans = []
+    for edit in edits:
+        if not isinstance(edit, dict) or set(edit) != {"before", "after"}:
+            raise ValueError("每处修订需要 before 和 after 两段正文")
+        before, after = edit["before"], edit["after"]
+        if (not isinstance(before, str) or not isinstance(after, str) or not before.strip() or not after.strip()
+                or before == after or len(before) > 1500 or len(after) > 2200
+                or re.search(r"[\x00-\x1f\x7f]", before + after) or body.count(before) != 1):
+            raise ValueError("before 须逐字匹配当前正文中的一个位置，修订限于一个段落")
+        start = body.index(before)
+        end = start + len(before)
+        paragraph = body[body.rfind("\n", 0, start) + 1:].split("\n", 1)[0].strip()
+        if (re.match(r"^(?:#|!\[|>|读图说明|图\s*\d|Figure\s+\d|Fig\.\s*\d|\|)", paragraph, re.I) or "](" in paragraph
+                or re.search(r"\]\(|https?://|/api/media/|\{\{media:|```|<[a-z!/]", before + after, re.I)
+                or after.lstrip().startswith(("#", ">", "!["))):
+            raise ValueError("只能修订普通正文，须保留标题、图片、图注、来源和版式")
+        spans.append((start, end, after))
+    revised, boundary = body, len(body)
+    for start, end, replacement in sorted(spans, reverse=True):
+        if end > boundary:
+            raise ValueError("正文修订区间重叠")
+        revised = revised[:start] + replacement + revised[end:]
+        boundary = start
+    parser = MarkdownIt("commonmark", {"html": False})
+    def links(text):
+        return [(node.type, node.attrGet("src") or node.attrGet("href"))
+                for token in parser.parse(text) for node in token.children or [] if node.type in {"image", "link_open"}]
+    if links(body) != links(revised):
+        raise ValueError("修订改变了来源或图片链接")
+    return revised
+
+
 def article_recovery_context(memory, jobs):
     """Recover richer formatting on resume only from the exact, already-frozen reviewer bytes."""
     old = memory.get("working_drafts") or []

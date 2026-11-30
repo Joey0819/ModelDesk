@@ -39,13 +39,20 @@ def _parser():
     return MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
 
 
-def _body_tokens(content, title):
+def _body_tokens(content, title, *, restored_article=False):
     """Omit only a redundant opening title, leaving source text/hash intact."""
     tokens = _parser().parse(content)
-    if (len(tokens) < 3 or tokens[0].type != "heading_open"
-            or tokens[1].type != "inline" or tokens[2].type != "heading_close"):
+    start = 0
+    if (restored_article and len(tokens) >= 6 and tokens[0].type == "paragraph_open"
+            and tokens[1].type == "inline" and len(tokens[1].content) <= 40
+            and all(child.type == "text" for child in tokens[1].children or [])
+            and tokens[2].type == "paragraph_close" and tokens[3].tag == "h1"):
+        # A recovered HTML article can have a one-line category above its title.
+        start = 3
+    if (len(tokens) < start + 3 or tokens[start].type != "heading_open"
+            or tokens[start + 1].type != "inline" or tokens[start + 2].type != "heading_close"):
         return tokens
-    children = tokens[1].children or []
+    children = tokens[start + 1].children or []
     # Preserve headings carrying links/images, which contain more than a title.
     allowed = {"text", "code_inline", "strong_open", "strong_close", "em_open", "em_close", "s_open", "s_close", "softbreak", "hardbreak"}
     if any(token.type not in allowed for token in children):
@@ -53,7 +60,7 @@ def _body_tokens(content, title):
     heading = "".join(" " if token.type in {"softbreak", "hardbreak"} else token.content for token in children)
     def normalize(value):
         return " ".join(unicodedata.normalize("NFKC", value).split())
-    return tokens[3:] if normalize(heading) == normalize(title) else tokens
+    return tokens[:start] + tokens[start + 3:] if normalize(heading) == normalize(title) else tokens
 
 
 def _safe_link(value):
@@ -132,7 +139,9 @@ def prepare_document(job, artifact_id, include_video=False):
             else:
                 document.warnings.append("视频不嵌入打印文档，请从成果面板或图文成果包查看原视频：" + (entry["caption"] or entry["name"]))
         document.content = delivery_media._portable_markdown(content, entries, delivery.get("media_reuse_origins"))
-    document.tokens = _body_tokens(document.content, document.title)
+    restoration = ((job.get("result") or {}).get("delivery") or {}).get("restoration")
+    document.tokens = _body_tokens(document.content, document.title,
+                                   restored_article=document.is_final_delivery and bool(restoration))
     for block in document.tokens:
         for token in block.children or []:
             if token.type == "image" and token.attrGet("src") not in document.images:

@@ -1,10 +1,23 @@
 import hashlib
 import unittest
 
-from backend.revision_document import article_recovery_context, restored_article
+from backend.revision_document import apply_review_edits, article_recovery_context, restored_article
 
 
 class RestoredArticleTests(unittest.TestCase):
+    def test_edit_only_literal_non_overlapping_prose_and_preserve_figures_and_sources(self):
+        text = "# A title\n\nA paragraph and another thought.\n\n![Fig](/api/media/test)\n\n图 1｜题注\n\n[Study](https://example.org)"
+        corrected = apply_review_edits(text, [{"before": "A paragraph", "after": "Two related findings"},
+                                             {"before": "another thought", "after": "a measured result"}])
+        self.assertEqual(corrected, text.replace("A paragraph", "Two related findings").replace("another thought", "a measured result"))
+        for edits in ([{"before": a, "after": b}] for a, b in (
+                ("A title", "Changed"), ("题注", "Changed"), ("Study", "X](https://other.example/"),
+                ("/api/media/test", "/api/media/other"), ("paragraph", "x\n\n# heading"), ("absent", "invented"))):
+            with self.assertRaises(ValueError):
+                apply_review_edits(text, edits)
+        with self.assertRaises(ValueError):
+            apply_review_edits(text, [{"before": "A paragraph", "after": "New"}, {"before": "paragraph", "after": "Part"}])
+
     def setUp(self):
         self.source = "source"
         self.old = [dict(id=f"old-{i}", job_id=self.source, kind="image", sha256=str(i) * 64, slot_id=f"role-art-{i}",

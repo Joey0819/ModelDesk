@@ -304,6 +304,14 @@ class DocumentExportTests(unittest.IsolatedAsyncioTestCase):
         delivery['content'] = '# Project Report\n\n# Project Report'
         self.assertEqual(html_document(self.source()).decode().count('<h1>'), 2)
 
+    def test_restored_review_keeps_its_category_and_prints_the_article_title_once(self):
+        self.job["result"]["delivery"].update(title="Reviewed article",
+            content="每周 AI 知识\n\n# Reviewed article\n\n正文", restoration={"source_job_id": "old"})
+        page = html_document(self.source(), layout="article").decode()
+        self.assertEqual(page.count("<h1>Reviewed article</h1>"), 1)
+        self.assertIn("每周 AI 知识", page)
+        self.assertIn("正文", page)
+
     def test_invalid_control_characters_are_an_explicit_export_error(self):
         self.job['result']['delivery']['content'] = 'valid' + chr(0) + 'invalid'
         with self.assertRaises(HTTPException) as error:

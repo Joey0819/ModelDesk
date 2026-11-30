@@ -538,7 +538,7 @@
 .group-member-message .markdown > :first-child { margin-top: 2px; }
 .group-muse-turn .group-turn-record { margin-left: 0; }
 .group-message-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px; }
-.group-discussion-preview { margin: 9px 0 0 36px; }
+.group-turn-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 9px 0 0 36px; }
 .group-message-actions > .subtle-button { border: 0; height: auto; padding: 2px 0; font-size: 10px; background: none; color: var(--muted); }
 .group-message-actions > .group-inline-muse-btn { color: #946028; font-weight: 500; }
 .group-turn-running { display: flex; align-items: center; gap: 8px; margin-left: 36px; color: var(--muted); font-size: 11px; padding: 8px 0; }
@@ -791,6 +791,11 @@ button.group-live-badge { background: var(--shell-paper); border: 1px solid var(
 .group-compose-summary .attachment-tray { max-height: 62px; overflow: auto; }
 .group-compose-summary .attachment-shared-toggle > span { display: none; }
 .group-room-compose .group-composer { max-width: 920px; }
+.group-revision-source { display: flex; align-items: center; gap: 8px; margin: 7px 9px 0; padding: 4px 6px 4px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--shell-wash); font-size: 11px; }
+.group-revision-source > div { display: flex; flex: 1; align-items: baseline; gap: 8px; min-width: 0; }
+.group-revision-source strong { flex-shrink: 0; color: var(--ink); }
+.group-revision-source span { min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-revision-source > button { flex-shrink: 0; height: 28px; font-size: 11px; }
 .group-room-compose .group-composer textarea { min-height: 52px; max-height: 120px; font-size: 14px; line-height: 1.6; padding: 7px 12px; }
 .group-room-compose .group-composer .composer-footer { padding: 2px 9px 7px; gap: 8px; }
 .group-composer .composer-footer > button { margin-left: auto; min-height: 34px; height: 34px; font-size: 12px; white-space: nowrap; }

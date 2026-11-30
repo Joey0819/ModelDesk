@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import re
+from html.parser import HTMLParser
 
 from fastapi import HTTPException
 
@@ -24,6 +25,117 @@ def is_feishu_task(job):
 
 def is_composer_task(job):
     return not (job.get("external_source") or {}).get("platform")
+
+
+class _ArticleText(HTMLParser):
+    """Read prose from an editor's HTML draft. Never execute or fetch its contents."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.in_article = self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "article":
+            self.in_article += 1
+        if tag in {"script", "style", "svg", "button"}:
+            self.hidden += 1
+        if tag in {"p", "h1", "h2", "h3", "li", "figcaption", "tr", "br"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag == "article":
+            self.in_article = max(0, self.in_article - 1)
+        if tag in {"script", "style", "svg", "button"}:
+            self.hidden = max(0, self.hidden - 1)
+
+    def handle_data(self, data):
+        if self.in_article and not self.hidden:
+            self.parts.append(data)
+
+
+def saved_drafts(job):
+    result = job.get("result") or {}
+    delivery = result.get("delivery") or {}
+    messages = result.get("messages") or []
+    drafts = []
+    for step in delivery.get("steps") or []:
+        text = step.get("output")
+        if (step.get("status") != "complete" or step.get("kind") != "model"
+                or step.get("output_kind", "text") != "text" or not isinstance(text, str) or not text.strip()):
+            continue
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if step.get("output_sha256"):
+            if step["output_sha256"] != digest:
+                continue
+        elif not any(m.get("step_id") == step.get("id") and m.get("content") == text
+                     and not m.get("error") and not m.get("incomplete") for m in messages):
+            continue
+        # A reviewer may return a fenced publishable article plus scripts for export.
+        # Quote its readable article, keeping the digest of the original step receipt.
+        html = re.search(r"```html\s+(.*?)```", text, re.I | re.S)
+        if html and re.search(r"<article\b", html[1], re.I):
+            reader = _ArticleText()
+            reader.feed(html[1])
+            text = "\n".join(line.strip() for line in "".join(reader.parts).splitlines() if line.strip()) or text
+        drafts.append({"step_id": step.get("id"), "member_id": step.get("member_id"),
+                       "source_sha256": digest, "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                       "content": text})
+    if not delivery and job.get("group_delivery_mode") == "discussion":
+        for message in messages:
+            text = message.get("content")
+            if (message.get("phase") != "plan" and not message.get("error") and not message.get("incomplete")
+                    and isinstance(text, str) and text.strip()):
+                digest = hashlib.sha256(text.encode()).hexdigest()
+                drafts.append({"member_id": message.get("member_id"), "content": text,
+                               "source_sha256": digest, "content_sha256": digest})
+    return drafts
+
+
+def room_predecessor(parent, job):
+    room = job.get("group_room_id")
+    return bool(parent and room and job.get("conversation_id") == room and parent.get("mode") == "group"
+                and parent.get("group_room_id") == parent.get("conversation_id") == room
+                and parent.get("project_id") == job.get("project_id")
+                and (is_composer_task(parent) or (parent.get("external_source") or {}).get("platform") == "routine")
+                and isinstance(parent.get("created_at"), str) and parent["created_at"] < job["created_at"])
+
+
+def has_revision_draft(job):
+    content = ((job.get("result") or {}).get("delivery") or {}).get("content")
+    return job.get("status") in {"complete", "error", "cancelled", "interrupted"} and (
+        (isinstance(content, str) and bool(content.strip())) or bool(saved_drafts(job)))
+
+
+def bind_revision_source(jobs, job):
+    """Pin the turn before the worker starts, so later scheduled posts cannot change its source."""
+    selected = job.get("group_revision_source_id")
+    if not is_composer_task(job) or job.get("group_context_mode") == "fresh":
+        if selected:
+            raise HTTPException(422, "选择底稿后请使用「继续本群任务」。")
+        return
+    if selected:
+        parent = jobs.get(selected)
+        if not room_predecessor(parent, job) or not has_revision_draft(parent):
+            raise HTTPException(422, "这份底稿不属于当前群聊或没有可读取的正文。请从原稿所在的一轮选择。")
+        return
+    explicit_rework = re.search(r"\b(?:rework|revise|rewrite)\b|返工|改稿|重新排版|(?:修改|重写)(?:这|原|上|前|一下).{0,8}(?:稿|文)", job["prompt"], re.I)
+    if job.get("attachment_ids") or job.get("snapshot_id"):
+        return
+    candidates = sorted((item for item in jobs.values() if room_predecessor(item, job)),
+                        key=lambda item: (item["created_at"], item["id"]), reverse=True)
+    for item in candidates:
+        if explicit_rework and has_revision_draft(item):
+            job["group_revision_source_id"] = item["id"]
+            return
+        if item.get("group_revision_source_id") and is_composer_task(item):
+            job["group_revision_source_id"] = item["id"] if has_revision_draft(item) else item["group_revision_source_id"]
+            return
+        if not explicit_rework or item.get("group_context_mode") == "fresh":
+            break
+    # Standalone requests with text to revise remain valid. An ungrounded short
+    # follow-up needs the user to select a draft before authoring new material.
+    if explicit_rework and len(job["prompt"]) < 160 and "\n" not in job["prompt"] and ":" not in job["prompt"] and "：" not in job["prompt"]:
+        raise HTTPException(422, "没有找到可修改的群内底稿。请在原稿下选择「基于本轮修改」，或添加稿件。")
 
 
 def feishu_task_scope(job):
@@ -55,6 +167,17 @@ def task_records(jobs, job):
         return feishu_task_ancestors(jobs, job)
     if job.get("group_context_mode") == "fresh" or not is_composer_task(job):
         return []
+    if job.get("group_revision_source_id"):
+        chain = []
+        while parent_id := job.get("group_revision_source_id"):
+            parent = jobs.get(parent_id)
+            if not room_predecessor(parent, job) or not has_revision_draft(parent):
+                raise HTTPException(422, "找不到已选底稿或其已保存正文，请重新选择群内底稿。")
+            chain.append(parent)
+            if not is_composer_task(parent):
+                break
+            job = parent
+        return chain[::-1]
     records = sorted((item for item in jobs.values()
         if item.get("id") != job["id"] and item.get("mode") == "group"
         and is_composer_task(item)
@@ -89,6 +212,8 @@ def build_task_context(jobs, job):
                "reference_media": [], "warnings": []}
     if job.get("project_memory"):
         context["project_memory"] = copy.deepcopy(job["project_memory"])
+    if job.get("group_revision_source_id"):
+        context["revision_source_job_id"] = job["group_revision_source_id"]
     # Delivery preferences survive an interrupted first run without any prose.
     # They control local packaging only; no tool/agent permission is inherited.
     preferences = {}
@@ -109,6 +234,18 @@ def build_task_context(jobs, job):
     for item in reversed(previous):
         delivery = (item.get("result") or {}).get("delivery") or {}
         content = delivery.get("content")
+        if context.get("revision_source_job_id") == item["id"] and not (isinstance(content, str) and content.strip()):
+            drafts = saved_drafts(item)
+            if not drafts:
+                raise HTTPException(422, "所选底稿已无法核实，请从群内重新选择。")
+            first, *supporting = drafts
+            heading = re.search(r"^#\s+(.+)$", first["content"], re.M)
+            context["artifact"] = {"job_id": item["id"], "title": heading[1].strip() if heading else delivery.get("title", ""),
+                "status": "working_draft", "missing_outputs": delivery.get("limitations", []),
+                "document_spec": copy.deepcopy((delivery.get("task_spec") or {}).get("documents", {})), **first}
+            if supporting:
+                context["working_drafts"] = supporting
+            continue
         if isinstance(content, str) and content.strip():
             artifact = {"job_id": item["id"], "title": delivery.get("title", ""),
                 "status": delivery.get("status"), "content": content,
@@ -172,6 +309,8 @@ def quote_task_context(context):
     return ("本任务的持久上下文：requests 按时间排列，保留原始目标，后续用户修改覆盖冲突的旧要求。"
             "本轮未提及的原有约束仍有效；历史验收条件只是参考，不可当作新增用户要求。"
             "artifact 是最近实际底稿，失败或补图任务不清空它；partial 不代表验收通过。"
+            "如有 revision_source_job_id，本轮修改其真实正文与原图；使用原稿的主题和语言。"
+            "working_drafts 是同一轮成员已保存的修订或审稿正文；结合底稿采纳适用的修订。项目名称不是文章主题。"
             "若存在 baseline_artifact，它是修改失败前最近完整交付，请在此基础上合并新的修改，不能用失败说明替换正文。"
             "若 baseline_artifact 有 content_ref，其正文与引用的 artifact.content 逐字相同，只保存一次；"
             "引用绑定 job_id 和 content_sha256。两个记录仍保留各自来源和状态，旧稿完成不代表新任务已经通过验收。"
@@ -186,7 +325,9 @@ def quote_task_context(context):
 def context_summary(context):
     if not context:
         return None
-    return {key: copy.deepcopy(value) for key, value in context.items() if key not in {"artifact", "baseline_artifact", "reference_documents"}} | {
+    return {key: copy.deepcopy(value) for key, value in context.items() if key not in {"artifact", "baseline_artifact", "reference_documents", "working_drafts"}} | {
+        **({"working_drafts": [{key: value for key, value in draft.items() if key != "content"}
+                              for draft in context["working_drafts"]]} if context.get("working_drafts") else {}),
         "reference_documents": [{key: value for key, value in item.items() if key != "content"}
                                 for item in context.get("reference_documents", [])],
         "artifact": ({key: value for key, value in context["artifact"].items() if key != "content"}

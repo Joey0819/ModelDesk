@@ -43,6 +43,7 @@ import {
   groupMemberColor,
   groupMessages,
   groupRecipients,
+  groupRevisionSource,
   groupTimeline,
   groupMessageRequest,
   groupScopeKey,
@@ -147,7 +148,11 @@ const excerptComponents = {
   pre: () => null,
 };
 
-export function GroupDeliveryProgress({ job, onOpenArtifacts }) {
+function ReviseGroupTurnButton({ onClick }) {
+  return <button className="subtle-button group-revise-turn" type="button" onClick={onClick}>基于本轮修改</button>;
+}
+
+export function GroupDeliveryProgress({ job, onOpenArtifacts, onRevise }) {
   const delivery = job.result?.delivery || {};
   const active = groupActive(job);
   const [artifact] = deriveArtifacts({ ...job, mode: 'group' }, API_BASE);
@@ -167,7 +172,7 @@ export function GroupDeliveryProgress({ job, onOpenArtifacts }) {
     ? '协作在安排阶段中断，可展开下方步骤查看详情'
     : delivery.title;
   return <section className={`group-delivery-progress group-delivery-${state}`} aria-label="自动交付进度" aria-live={active ? 'polite' : 'off'}>
-    <header>{active ? <span className="small-spinner" /> : <Icon name="file" size={16} />}<strong>{label || '正在同步交付进度'}</strong>{hasOutput && <button className="subtle-button group-delivery-action" type="button" onClick={() => onOpenArtifacts(job, true)}><Icon name="panel" size={14} />{state === 'complete' ? '查看完整成果' : filesAwaitReview ? '查看文件与验收意见' : '查看部分成果'}</button>}</header>
+    <header>{active ? <span className="small-spinner" /> : <Icon name="file" size={16} />}<strong>{label || '正在同步交付进度'}</strong>{hasOutput && <button className="subtle-button group-delivery-action" type="button" onClick={() => onOpenArtifacts(job, true)}><Icon name="panel" size={14} />{state === 'complete' ? '查看完整成果' : filesAwaitReview ? '查看文件与验收意见' : '查看部分成果'}</button>}{onRevise && <ReviseGroupTurnButton onClick={onRevise} />}</header>
     {deliveryTitle && <h3 className="group-delivery-title">{deliveryTitle}</h3>}
     {excerpt && <div className="group-delivery-excerpt" aria-label="成果正文摘录">
       <Markdown components={excerptComponents}>{excerpt}</Markdown>
@@ -219,15 +224,17 @@ export function TaskPrompt({ text = '', hasResult = false }) {
   return <details className="group-original-prompt"><summary><strong>任务要求</strong><span>{text.replace(/\s+/g, ' ').slice(0, previewLength)}…</span><small>展开完整要求 · {text.length} 字符</small></summary><Markdown>{text}</Markdown></details>;
 }
 
-export function GroupTurn({ job, room, onOpenArtifacts, onSendToMuse, onHandOffToAgent, onQuoteReply }) {
+export function GroupTurn({ job, room, onOpenArtifacts, onSendToMuse, onHandOffToAgent, onQuoteReply, onRevise, revisionSourceLabel }) {
   const messages = groupMessages(job, room);
   const recipients = groupRecipients(job, room);
   const automatic = groupDeliveryMode(job) === 'auto';
   const MessageContainer = automatic ? 'details' : 'div';
   const hasDiscussionOutput = !automatic && deriveArtifacts({ ...job, mode: 'group' }).length > 0;
+  const source = onRevise && groupRevisionSource(job, room);
+  const revise = source ? () => onRevise(source, job) : undefined;
   return <article className="group-room-turn" data-group-job={job.id} tabIndex={-1} aria-label={`群聊记录 ${dateLabel(job.created_at)}`}>
     <div className="group-user-message"><header><strong>你</strong><time>{dateLabel(job.created_at)}</time><CopyTextButton text={job.prompt} label="复制这条提问" /></header><div className="group-turn-recipients">{recipients.map((member) => <span key={member.id}>@{member.name}</span>)}{job.rounds > 1 && <span>共 {job.rounds} 轮深研</span>}</div><TaskPrompt text={job.prompt} hasResult={automatic && !groupActive(job) && Boolean(job.result?.delivery?.content || job.result?.delivery?.preview_content)} /><JobAttachments job={job} />{job.group_muse_source && <details className="group-muse-provenance"><summary>引用了 Muse 实际回复</summary><p>{job.group_muse_source.prompt}</p>{safeMuseThreadUrl(job.group_muse_source.thread_url) && <a href={safeMuseThreadUrl(job.group_muse_source.thread_url)} target="_blank" rel="noopener noreferrer">打开原始 Muse 会话 ↗</a>}<Markdown>{job.group_muse_source.response}</Markdown>{job.group_muse_source.truncated && <p>引用超过保存预算，完整回复保留在原始 Muse 任务中。</p>}<p>{job.group_muse_source.verification}</p><CopyTextButton text={job.group_muse_source.response} label="复制引用的 Muse 回复" /></details>}</div>
-    {automatic && <GroupDeliveryProgress job={job} onOpenArtifacts={onOpenArtifacts} />}
+    {automatic && <GroupDeliveryProgress job={job} onOpenArtifacts={onOpenArtifacts} onRevise={revise} />}
     {messages.length > 0 && <MessageContainer className={automatic ? "group-delivery-discussion" : "group-discussion-messages"}>
     {automatic && <summary>查看讨论与规划记录（{messages.length} 条）</summary>}
     {messages.map((message, index) => {
@@ -235,11 +242,14 @@ export function GroupTurn({ job, room, onOpenArtifacts, onSendToMuse, onHandOffT
       return <section className="group-member-message" style={{ '--member-color': groupMemberColor(message.member_id || message.model) }} key={`${message.member_id || message.model}-${message.round}-${index}`}><span className="group-member-avatar" aria-hidden="true">{message.member_name?.slice(0, 1) || 'A'}</span><div><header><strong>{message.member_name}</strong><small>{message.execution_label ? [message.execution_label, message.execution_model].filter(Boolean).join(' · ') : roleModelName({ id: message.model })}</small>{message.phase && <small className="group-phase-badge">{message.phase === 'plan' ? '统筹规划' : message.phase === 'synthesis' ? '统筹汇总' : '成员讨论'}</small>}{message.round > 1 && <small>第 {message.round} 轮</small>}</header>{message.error && <p className="output-error">发言失败：{message.error}</p>}{message.content && <MediaMarkdown job={job} content={message.content} allowExternalImages />}{message.incomplete && <p className="result-note">发言达到输出长度限制，内容可能不完整。</p>}<div className="group-message-actions"><CopyTextButton text={message.content || ''} label={`复制 ${message.member_name} 的发言`} />{message.content && onQuoteReply && <button className="subtle-button" type="button" onClick={() => onQuoteReply(message, job)}>@{message.member_name} 追问</button>}{!automatic && message.content && onSendToMuse && handoff.isVideoStoryboard && <button className="subtle-button group-inline-muse-btn group-smart-handoff" type="button" onClick={() => onSendToMuse(message.content, job)}><span className="group-muse-mark">M</span>一键交给 @Muse 生成视频</button>}{!automatic && message.content && onSendToMuse && !handoff.isVideoStoryboard && <button className="subtle-button group-inline-muse-btn" type="button" onClick={() => onSendToMuse(message.content, job)}><span className="group-muse-mark">M</span>准备 Muse 任务</button>}{!automatic && message.content && onHandOffToAgent && handoff.isCodeProposal && <button className="subtle-button group-smart-handoff" type="button" onClick={() => onHandOffToAgent(message.content, message.member_id, job.id)}>交给 @Codex 执行修改</button>}{!automatic && message.content && onHandOffToAgent && !handoff.isCodeProposal && <button className="subtle-button" type="button" onClick={() => onHandOffToAgent(message.content, message.member_id, job.id)}>交由代码 Agent</button>}</div></div></section>;
     })}
     </MessageContainer>}
-    {hasDiscussionOutput && <button className="subtle-button group-discussion-preview" type="button" onClick={() => onOpenArtifacts(job, true)}><Icon name="panel" size={14} />查看本轮发言</button>}
+    {!automatic && (hasDiscussionOutput || revise) && <div className="group-turn-actions">
+      {hasDiscussionOutput && <button className="subtle-button group-discussion-preview" type="button" onClick={() => onOpenArtifacts(job, true)}><Icon name="panel" size={14} />查看本轮发言</button>}
+      {revise && <ReviseGroupTurnButton onClick={revise} />}
+    </div>}
     {!automatic && groupActive(job) && <p className="group-turn-running" role="status"><span className="small-spinner" />成员正在依次阅读上下文并发言…</p>}
     {job.error && <p className="output-error" role="alert">{job.error}</p>}
     {!automatic && !groupActive(job) && !messages.length && <p className="result-note">本轮没有收到模型发言。记录已保存，可以继续发送消息。</p>}
-    <details className="group-turn-record"><summary>{job.result?.partial_failure ? automatic ? '本轮有未完成项' : '本轮部分发言失败' : statuses[job.status] || job.status} · 来源与运行记录</summary><ResultProvenance job={job} />{job.context_history && <p>本轮实际引用 {job.context_history.used_turns ?? 0} 轮会话历史；引用受上下文预算限制。</p>}<ul>{(job.events || []).filter((event) => ['log', 'error', 'tool_result'].includes(event.type)).map((event, index) => <li key={event.seq || index}>{event.message || event.text || `工具：${event.tool}`}</li>)}</ul></details>
+    <details className="group-turn-record"><summary>{job.result?.partial_failure ? automatic ? '本轮有未完成项' : '本轮部分发言失败' : statuses[job.status] || job.status} · 来源与运行记录</summary><ResultProvenance job={job} />{job.group_revision_source_id && <p data-revision-origin-job={job.group_revision_source_id}>修改底稿 · {revisionSourceLabel || job.group_revision_source_id}</p>}{job.context_history && <p>本轮实际引用 {job.context_history.used_turns ?? 0} 轮会话历史；引用受上下文预算限制。</p>}<ul>{(job.events || []).filter((event) => ['log', 'error', 'tool_result'].includes(event.type)).map((event, index) => <li key={event.seq || index}>{event.message || event.text || `工具：${event.tool}`}</li>)}</ul></details>
   </article>;
 }
 
@@ -333,6 +343,7 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
   const [documentOptions, setDocumentOptions] = useState({ documentFormats: saved.documentFormats, documentLayout: saved.documentLayout });
   const [contextTurns, setContextTurns] = useState(saved.contextTurns);
   const [contextMode, setContextMode] = useState(saved.contextMode);
+  const [revisionSource, setRevisionSource] = useState(saved.revisionSource);
   const [attachmentPending, setAttachmentPending] = useState(false);
   const settingsDialog = useRef(null);
   const museDialog = useRef(null);
@@ -649,14 +660,27 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
     });
   }, [members]);
 
+  const selectRevisionSource = (source, job) => {
+    const date = dateLabel(job.created_at);
+    setRevisionSource({ ...source, label: [date, source.label].filter(Boolean).join(' · ') });
+    setContextMode('continue');
+    if (runtimeMember) setRecipientIds([]);
+    requestAnimationFrame(() => composerInputRef.current?.focus());
+  };
+
+  const changeContextMode = (mode) => {
+    setContextMode(mode);
+    if (mode === 'fresh') setRevisionSource(null);
+  };
+
   useEffect(() => { onContextChange(saved.context); onClearArtifacts(); }, [saved, onContextChange, onClearArtifacts]);
   useEffect(() => {
     if ((context.project_id || null) === (projectId || null)) {
-      localStorage.setItem(groupDraftKey(projectId, roomId), JSON.stringify({ prompt, recipientIds, harnessMode, deliveryMode, backgroundMode, ...outputOptions, ...documentOptions, contextTurns, contextMode, context }));
+      localStorage.setItem(groupDraftKey(projectId, roomId), JSON.stringify({ prompt, recipientIds, harnessMode, deliveryMode, backgroundMode, ...outputOptions, ...documentOptions, contextTurns, contextMode, context, revisionSource }));
       if (appliedReceipt) acknowledge(appliedReceipt);
       if (appliedRuntimeReceipt) acknowledgeRuntime(appliedRuntimeReceipt);
     }
-  }, [prompt, recipientIds, harnessMode, deliveryMode, backgroundMode, outputOptions, documentOptions, contextTurns, contextMode, context, projectId, roomId, appliedReceipt, acknowledge, appliedRuntimeReceipt, acknowledgeRuntime]);
+  }, [prompt, recipientIds, harnessMode, deliveryMode, backgroundMode, outputOptions, documentOptions, contextTurns, contextMode, context, revisionSource, projectId, roomId, appliedReceipt, acknowledge, appliedRuntimeReceipt, acknowledgeRuntime]);
   useEffect(() => {
     if (initialResultRevealRef.current && initialJob && workMode === 'discussion') {
       initialResultRevealRef.current = false;
@@ -696,6 +720,7 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
     const member = members.find((item) => groupMemberKind(item) === 'muse');
     if (!member) { setHarnessNotice('请先在“添加 Agent”中加入 Muse 原生 Agent，再准备任务。'); return; }
     setRecipientIds([member.id]);
+    setRevisionSource(null);
     setPrompt(sourceJob ? buildMuseHandoffPrompt(text, sourceJob, room) : text);
     setHarnessNotice('已准备 Muse 任务草稿。检查内容后，点击“派发 Muse”才会操作原生应用。');
   }, [members, room]);
@@ -726,7 +751,7 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
       if (matched.status !== 'complete') return;
       const deliverable = extractGroupDeliverable(matched, room);
       if (matched.result?.partial_failure || !deliverable) { setHarnessNotice('本轮存在失败、不完整输出或没有可用结论，已保留原始记录。请检查成员发言后自行准备任务，不自动生成执行草稿。'); return; }
-      if (prompt.trim()) { setHarnessNotice('讨论已完成，当前输入草稿已保留。可在成员发言下点击“准备 Muse 任务”或“交由代码 Agent”。'); return; }
+      if (prompt.trim() || revisionSource) { setHarnessNotice('讨论已完成，当前输入草稿已保留。可在成员发言下点击“准备 Muse 任务”或“交由代码 Agent”。'); return; }
       if (pending.mode === 'discuss_muse') {
         prepareMuseDraft(pending.userPrompt, matched);
       } else if (pending.mode === 'discuss_agent') {
@@ -734,7 +759,7 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
       }
     });
     return () => { disposed = true; };
-  }, [jobs, prepareMuseDraft, handOffToAgent, room, prompt]);
+  }, [jobs, prepareMuseDraft, handOffToAgent, room, prompt, revisionSource]);
 
   const errors = [
     ...(selectionError ? [selectionError] : []),
@@ -748,19 +773,19 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
     ...(!runtimeMember && !status ? ['正在读取模型连接状态。'] : []),
     ...(room && !loading && !runtimeMember && !selectedMembers.length && !(deliveryMode === 'auto' && deliveryMembers.some((member) => ['image', 'mcp'].includes(groupMemberKind(member)) && (!recipientIds.length || recipientIds.includes(member.id)))) && !(coordinatorModel && !recipientIds.length) ? ['本群还没有 LLM 成员，请添加模型成员，或明确选择一位运行时 Agent。'] : []),
   ];
-  const canSend = Boolean(room && !submission && !runtimePending && prompt.trim() && (runtimeMember ? runtimeReady : !errors.length) && !loading && !busy && !runtimeDispatching && !activeJob && !attachmentPending && !transfers);
+  const canSend = Boolean(room && !submission && !runtimePending && prompt.trim() && (runtimeMember ? runtimeReady && !revisionSource : !errors.length) && !loading && !busy && !runtimeDispatching && !activeJob && !attachmentPending && !transfers);
   const canRetry = Boolean(room && submission && !accepted && !busy);
   const canRetryRuntime = Boolean(room && runtimePending && !runtimeAccepted && !runtimeDispatching);
   const pendingRuntimeName = members.find((member) => member.id === runtimePending?.body.member_id)?.name;
-  const runtimeIntent = useMemo(() => runtimeMember && prompt.trim() && (runtimeKind === 'muse' || projectId)
+  const runtimeIntent = useMemo(() => runtimeMember && !revisionSource && prompt.trim() && (runtimeKind === 'muse' || projectId)
     ? { ...groupRuntimeRequest({ member: runtimeMember, projectId, roomId, prompt }), contextTurns }
-    : null, [runtimeMember, runtimeKind, projectId, roomId, prompt, contextTurns]);
+    : null, [runtimeMember, runtimeKind, projectId, roomId, prompt, contextTurns, revisionSource]);
   const activeHarness = GROUP_HARNESS_MODES.find((item) => item.id === harnessMode) || GROUP_HARNESS_MODES[0];
   const messageBody = useMemo(() => groupMessageRequest({
-    prompt, recipientIds, context, contextTurns, contextMode,
+    prompt, recipientIds, context, contextTurns, contextMode, revisionSource,
     rounds: deliveryMode === 'discussion' ? activeHarness.rounds || 1 : 1,
     deliveryMode, backgroundMode, ...outputOptions, ...documentOptions,
-  }), [prompt, recipientIds, context, contextTurns, contextMode, activeHarness, deliveryMode, backgroundMode, outputOptions, documentOptions]);
+  }), [prompt, recipientIds, context, contextTurns, contextMode, revisionSource, activeHarness, deliveryMode, backgroundMode, outputOptions, documentOptions]);
 
   useEffect(() => {
     if (!accepted || !submission || appliedReceiptRef.current === submission.id || (context.project_id || null) !== (projectId || null)) return;
@@ -773,6 +798,7 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
       if (sameDraft) {
         setPrompt((current) => current.trim() === body.prompt ? '' : current);
         setContextMode('continue');
+        setRevisionSource((current) => current?.jobId === body.revision_source_job_id ? null : current);
         onContextChange((current) => ({
           ...current,
           attachment_ids: current.attachment_ids.filter((id) => !body.attachment_ids?.includes(id)),
@@ -905,7 +931,7 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
   };
   const targetLabel = recipientIds.length ? deliveryMembers.filter((member) => recipientIds.includes(member.id)).map((member) => `@${member.name}`).join('、') || '重新选择成员' : '全组协作';
   const modeLabel = runtimeMember ? '单独派发' : deliveryMode === 'auto' ? backgroundMode ? '自动完成 · 后台托管' : '自动完成' : '仅讨论';
-  const contextLabel = contextMode === 'fresh' ? '新任务' : '继续任务';
+  const contextLabel = contextMode === 'fresh' ? '新任务' : revisionSource ? '修改底稿' : '继续任务';
 
   return <>
     <GroupHeader {...header} onOpenTodo={room && onOpenTodo ? () => onOpenTodo(room) : undefined} roomId={roomId} roomTitle={room?.title || header.roomTitle} workMode={workMode} onWorkModeChange={setWorkMode} memberCount={members.length} onOpenRoster={room ? () => rosterDialog.current?.showModal() : undefined} onOpenMuse={renderIntegration ? openMuse : undefined} onOpenRoutines={room ? () => setRoutinesOpen(true) : undefined} feishuConnected={feishuConnected} onOpenFeishu={openFeishu} focusHistory={focusHistory} onToggleFocusHistory={toggleReading} artifactsVisible={artifactsVisible} onToggleResults={toggleResults} resultAvailable={resultAvailable} />
@@ -1079,7 +1105,8 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
               const parentJob = history.jobs.find((job) => job.id === value.parent_job_id);
               return <GroupAgentTaskTurn key={`agent-${value.id}`} task={value} onOpenTaskMode={setWorkMode} onUseAgentOutput={useAgentOutput} onOpenCreative={parentJob && deriveArtifacts(parentJob).length ? () => openTurnArtifact(parentJob) : undefined} />;
             }
-            return <GroupTurn key={value.id} job={value} room={room || { team_snapshot: { members: [] } }} onOpenArtifacts={openTurnArtifact} onSendToMuse={prepareMuseDraft} onHandOffToAgent={handOffToAgent} onQuoteReply={quoteReplyToMember} />;
+            const origin = value.group_revision_source_id ? history.jobs.find((job) => job.id === value.group_revision_source_id) : null;
+            return <GroupTurn key={value.id} job={value} room={room || { team_snapshot: { members: [] } }} onOpenArtifacts={openTurnArtifact} onSendToMuse={prepareMuseDraft} onHandOffToAgent={handOffToAgent} onQuoteReply={quoteReplyToMember} onRevise={selectRevisionSource} revisionSourceLabel={groupRevisionSource(origin, room)?.label} />;
           })}
         </>}
       </div>
@@ -1145,7 +1172,7 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
             </button>
           ))}
         </div>
-            {!runtimeMember && <><div className="group-context-heading"><h3>任务记忆</h3><ProjectMemoryDialog /></div><TaskContextControl value={contextMode} onChange={setContextMode} disabled={busy || Boolean(activeJob)} jobs={jobs} /></>}
+            {!runtimeMember && <><div className="group-context-heading"><h3>任务记忆</h3><ProjectMemoryDialog /></div><TaskContextControl value={contextMode} onChange={changeContextMode} disabled={busy || Boolean(activeJob)} jobs={jobs} hasRevisionSource={Boolean(revisionSource)} /></>}
             <details className="group-advanced-context"><summary>工具与更多上下文</summary>
               <section className="group-message-settings"><label>最近对话上下文<select aria-label="群聊上下文轮数" value={contextTurns} onChange={(event) => setContextTurns(Number(event.target.value))}>{[1, 4, 6, 8, 12].map((count) => <option key={count} value={count}>{count} 轮</option>)}</select></label><p>仅引用当前群聊的实际记录；过长内容按模型上下文预算截断。</p><ContextAttachments mode="group" value={context} onChange={onContextChange} jobs={jobs} disabled={busy || Boolean(activeJob)} onOpenProjects={onOpenProjects} /></section>
             </details>
@@ -1182,12 +1209,17 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
           </div>
         )}
         <form className="composer group-composer" onSubmit={send} onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }} onDrop={(event) => attachmentRef.current?.handleDrop(event)}>
+          {revisionSource && <div className="group-revision-source" data-revision-source-job={revisionSource.jobId}>
+            <div id="group-composer-revision-source"><strong>修改底稿</strong><span title={revisionSource.label}>{revisionSource.label}</span></div>
+            <button type="button" className="subtle-button" aria-label="移除修改底稿" onClick={() => { setRevisionSource(null); composerInputRef.current?.focus(); }}>移除</button>
+          </div>}
           <textarea
             ref={composerInputRef}
             aria-label="群聊消息"
             aria-autocomplete="list"
             aria-controls={composerSuggestions.length ? 'group-composer-suggestions' : undefined}
             aria-activedescendant={composerSuggestions.length ? `group-composer-option-${Math.min(suggestionIndex, composerSuggestions.length - 1)}` : undefined}
+            aria-describedby={revisionSource ? 'group-composer-revision-source' : undefined}
             maxLength={12000}
             value={prompt}
             onChange={(event) => {
@@ -1229,7 +1261,7 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
               }
             }}
             rows={focusHistory ? 1 : 2}
-            placeholder={runtimeMember ? `描述要交给 ${runtimeMember.name} 的任务…` : deliveryMode === 'auto' ? '描述你需要的成果…' : '给项目群发消息…'}
+            placeholder={revisionSource ? '描述你要怎样修改这轮成果…' : runtimeMember ? `描述要交给 ${runtimeMember.name} 的任务…` : deliveryMode === 'auto' ? '描述你需要的成果…' : '给项目群发消息…'}
           />
           <div className="composer-footer">
             <span className="group-input-hint">@ 点名 · / 配方</span>
@@ -1243,7 +1275,7 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
           {canRetryRuntime && <button className="subtle-button" type="button" onClick={() => runtimeDispatch.send()}>{runtimeWarning ? '重新检查上次派发' : '重试上次派发'}</button>}
         </div>}
         {(!runtimeMember && (errors.length > 0 || attachmentPending || transfers > 0)) && <p className="mission-form-note">{attachmentPending || transfers > 0 ? '请等待资料准备完成。' : errors[0]}</p>}
-        {runtimeMember && <p className="group-runtime-boundary">{runtimeKind === 'muse' ? (hostIsMacos(status) ? (REMOTE_CLIENT ? 'Muse 原生窗口操作需要在 Mac 端派发。' : runtimeReadiness.ready ? '将操作本机 Muse。回复与文件仅在桥接实际读取后显示；附件不会自动传入原生应用。' : `${runtimeReadiness.label}：${runtimeReadiness.detail} 请打开 Muse 面板检查连接。`) : 'Muse 原生窗口操作仅在 Mac 上可用；当前主机不是 Mac，无法派发 Muse 任务。') : !projectId ? '代码 Agent 需要选择本地 Git 项目。' : !runtimeReady ? (runtimeEngine?.error || '请在“Agent 与连接”检查本机执行器安装与登录状态。') : '将在隔离 Git 工作区执行，改动需要独立审阅和你的合入审批。附件不会自动传入执行器。'} <button type="button" className="subtle-button" onClick={refreshRuntimeStatus}>重新检查执行器</button></p>}
+        {runtimeMember && (revisionSource ? <p className="group-runtime-boundary">要使用这份修改底稿，请在任务设置中选择协作组或模型成员。</p> : <p className="group-runtime-boundary">{runtimeKind === 'muse' ? (hostIsMacos(status) ? (REMOTE_CLIENT ? 'Muse 原生窗口操作需要在 Mac 端派发。' : runtimeReadiness.ready ? '将操作本机 Muse。回复与文件仅在桥接实际读取后显示；附件不会自动传入原生应用。' : `${runtimeReadiness.label}：${runtimeReadiness.detail} 请打开 Muse 面板检查连接。`) : 'Muse 原生窗口操作仅在 Mac 上可用；当前主机不是 Mac，无法派发 Muse 任务。') : !projectId ? '代码 Agent 需要选择本地 Git 项目。' : !runtimeReady ? (runtimeEngine?.error || '请在“Agent 与连接”检查本机执行器安装与登录状态。') : '将在隔离 Git 工作区执行，改动需要独立审阅和你的合入审批。附件不会自动传入执行器。'} <button type="button" className="subtle-button" onClick={refreshRuntimeStatus}>重新检查执行器</button></p>)}
 
       </div>
     </>}

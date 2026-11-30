@@ -44,6 +44,7 @@ class RoomRequest(BaseModel):
 class MessageRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     client_request_id: uuid.UUID | None = None
+    revision_source_job_id: uuid.UUID | None = None
     prompt: str = Field(min_length=1, max_length=12000)
     recipient_member_ids: list[str] = Field(default_factory=list, max_length=4)
     muse_task_id: uuid.UUID | None = None
@@ -472,6 +473,8 @@ async def submit_message(identifier: str, request: MessageRequest, project_id: s
 
 def message_receipt(room_id, request):
     body = request.model_dump(mode="json", exclude={"client_request_id"})
+    if request.revision_source_job_id is None:
+        body.pop("revision_source_job_id")
     # The saved roster controls the order of these recipients.
     body["recipient_member_ids"].sort()
     digest = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -538,7 +541,7 @@ async def create_room_message(room, request, *, native_allowed, job_id, external
             raise HTTPException(422, "这些接收成员的模型尚未连接：" + "、".join(missing))
     from .readiness import preflight_connections
     await preflight_connections(endpoint_models)
-    body = request.model_dump(mode="json", exclude={"client_request_id", "recipient_member_ids", "muse_task_id", "delivery_mode", "background_mode", "output_format", "image_count", "media_provider", "context_mode", "document_formats", "document_layout"})
+    body = request.model_dump(mode="json", exclude={"client_request_id", "revision_source_job_id", "recipient_member_ids", "muse_task_id", "delivery_mode", "background_mode", "output_format", "image_count", "media_provider", "context_mode", "document_formats", "document_layout"})
     try:
         job_request = workbench.JobRequest(**body, mode="group", project_id=room["project_id"], conversation_id=room["id"],
                                            models=room_models(room), roles=room_roles(room))
@@ -558,6 +561,8 @@ async def create_room_message(room, request, *, native_allowed, job_id, external
                 "group_document_formats": request.document_formats, "group_document_layout": request.document_layout,
                 "group_runtime_allowed": request.delivery_mode == "auto",
                 "group_native_allowed": request.delivery_mode == "auto" and native_allowed is True}
+    if request.revision_source_job_id:
+        metadata["group_revision_source_id"] = str(request.revision_source_job_id)
     if external_source:
         metadata["external_source"] = copy.deepcopy(external_source)
     elif request.delivery_mode == "discussion" and request.context_mode == "continue":

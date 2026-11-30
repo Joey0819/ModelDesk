@@ -65,3 +65,11 @@ test('visual review shows actual sampling scope without claiming audio or full-f
   const html = renderToStaticMarkup(React.createElement(module.exports.Progress, {job:value}));
   for (const text of ['图片与视频检查依据', '0.2s', '1.8s', '不包含音轨或全片连续动作检查', '处实际画面']) assert.ok(html.includes(text), text);
 });
+
+test('restored articles identify the original images and name the editor who rechecked their changes', () => {
+  const value = job({ steps: [], restoration: { source_asset_ids: ['one', 'two'] } });
+  Object.assign(value.result.delivery.validation.review, { member_name: '审查者', independent_model: false, visual_input_count: 2 });
+  const html = renderToStaticMarkup(React.createElement(module.exports.Progress, { job: value }));
+  assert.ok(html.includes('2 张原图') && html.includes('审查者已复核自己修订的正文') && html.includes('2 处实际画面'));
+  assert.ok(!html.includes('0/0') && !html.includes('统筹模型已自检'));
+});

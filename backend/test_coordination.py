@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import io
 import json
 import tempfile
@@ -447,6 +448,76 @@ class CoordinationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((receipt["format"], receipt["layout"]), ("html", "article"))
         self.assertEqual(raw.count(b"<img "), 2)
         self.assertIn("1220元", raw.decode())
+
+    async def test_continue_saved_article_review_applies_one_validated_prose_edit_before_recheck(self):
+        from backend.document_delivery import DocumentStore
+
+        reader, _, original, _, assets, store = self.visibility_revision_fixture()
+        document_store = DocumentStore(Path(self.tmp.name).resolve() / "documents")
+        current = "推理模型在作答阶段分配计算资源。"
+        restored_detail = "推理模型在作答阶段分配计算资源，延迟与题目难度以及推理预算有关。"
+        reviewed_source = original.replace(restored_detail, current)
+        self.job["_task_context"]["working_drafts"] = [{"content_format": "article_markdown", "content": reviewed_source,
+            "content_sha256": hashlib.sha256(reviewed_source.encode()).hexdigest()}]
+
+        def verdict(passed):
+            return json.dumps({"goal_met": passed, "missing_requirements": [] if passed else ["body"],
+                "revision_instructions": "" if passed else "补回题目难度与推理预算对延迟的影响",
+                "checks": [{"requirement_id": "body", "met": passed, "evidence_status": "verified", "reason": "核查延迟背景"},
+                           {"requirement_id": "media-image", "met": True, "evidence_status": "verified", "reason": "两幅图与原图一致"}]}), False
+
+        with patch("backend.delivery_media.store", store), patch("backend.document_delivery.store", document_store), \
+             patch.object(coordination, "actionable_restoration_review", return_value=False), \
+             patch.object(group_delivery, "model_output", AsyncMock(return_value=verdict(False))):
+            prior = copy.deepcopy((await coordination.run(self.manager, copy.deepcopy(self.job)))["delivery"])
+        self.assertEqual(prior["status"], "partial")
+        self.assertIn(current, prior["content"])
+        self.assertNotIn(restored_detail, prior["content"])
+        self.job["status"] = "complete"
+        observed = []
+
+        async def provider(job, model, system, prompt, **kwargs):
+            self.assertEqual(model, reader["model"])
+            if "局部校正" in system and "文字编辑" in system:
+                self.assertIn(restored_detail, prompt)
+                self.assertIn(current, prompt.split("当前完整正文（before 只从这里取）：\n")[-1])
+                self.assertIn("补回题目难度与推理预算对延迟的影响", prompt)
+                self.assertEqual(kwargs["image_parts"], [])
+                span = "图1｜左侧是训练投入，右侧是作答阶段追加的计算。" if not observed else current
+                observed.append("edit")
+                return json.dumps([{"before": span, "after": restored_detail}]), False
+            observed.append("review")
+            self.assertIn(restored_detail, prompt.split("完整成品：\n")[-1])
+            self.assertIn("prior_prose_review", prompt)
+            self.assertEqual(len(kwargs["image_parts"]), 2)
+            return verdict(True)
+
+        with patch("backend.groups.store.get", return_value={"team_snapshot": self.job["group_team_snapshot"]}), \
+             patch("backend.delivery_media.store", store), patch("backend.document_delivery.store", document_store), \
+             patch("backend.media_providers.generate_image", AsyncMock()) as generate, \
+             patch("backend.antigravity_agent.run_antigravity_agent", AsyncMock()) as native, \
+             patch.object(group_delivery, "model_output", side_effect=provider):
+            await coordination.continue_run(self.manager, self.job["id"], self.job["group_room_id"], None,
+                coordination.ContinueRequest(expected_revision=prior["workflow"]["revision"]), transport())
+            await self.manager.tasks[self.job["id"]]
+        native.assert_not_awaited()
+        generate.assert_not_awaited()
+        delivery = self.job["result"]["delivery"]
+        self.assertEqual(observed, ["edit", "edit", "review"])
+        self.assertEqual(delivery["status"], "complete", delivery["limitations"])
+        self.assertEqual(delivery["content"], prior["content"].replace(current, restored_detail))
+        self.assertEqual(delivery["versions"][0], prior["versions"][0])
+        self.assertEqual(delivery["reviews"][0], prior["reviews"][0])
+        self.assertEqual([item["sha256"] for item in delivery["media"]], [item["sha256"] for item in assets])
+        correction = delivery["restoration"]["editorial_correction"]
+        self.assertEqual((correction["status"], correction["edit_count"], correction["base_version"], correction["artifact_version"]),
+                         ("applied", 1, 1, 2))
+        self.assertEqual(delivery["reviews"][-1]["editor_member_id"], reader["id"])
+        self.assertFalse(delivery["reviews"][-1]["independent_model"])
+        receipt, raw = document_store.read(self.job, delivery["documents"][0]["id"])
+        self.assertEqual(receipt["content_sha256"], delivery["artifact"]["content_sha256"])
+        self.assertEqual(raw.count(b"<img "), 2)
+        self.assertIn(restored_detail, raw.decode())
 
     def test_display_only_fast_path_rejects_substantive_edits(self):
         from backend.coordination_visual import display_only_revision

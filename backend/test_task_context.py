@@ -27,7 +27,13 @@ class TaskMemoryTests(unittest.TestCase):
             return dict(id=identifier, kind="model", status="complete", output_kind="text", output=text,
                         output_sha256=hashlib.sha256(text.encode()).hexdigest(), member_id=identifier)
         draft = step("writer", "# Why does AI pause?\nReal article")
-        review = step("editor", '```html\n<article><h1>Reviewed title</h1><p>100 × 10 + 40 × 8</p><svg>placeholder</svg></article><script>doEvil()</script>\n```')
+        review = step("editor", '''```html
+<article><h1>Reviewed title</h1><h2>阶梯计费</h2><p>100 × 10 + 40 × 8</p>
+<figure><svg><title>内部标题</title><desc>折前一千三百二十元，实付一千二百二十元。</desc><text>排版用文字</text></svg>
+<figcaption>图 1｜满减看折前</figcaption><button>下载 PNG</button></figure>
+<h2>资料来源</h2><p><a href="https://arxiv.org/abs/2501.12948">DeepSeek-R1 技术报告</a></p></article>
+<script>exportImage()</script>
+```''')
         corrupt = {**draft, "id": "tampered", "output": "another article"}
         original = turn(1, "每周科普文章", external_source={"platform": "routine"}, group_context_mode="fresh",
                         result={"delivery": {"status": "blocked", "content": "", "steps": [draft, review, corrupt]}})
@@ -51,8 +57,13 @@ class TaskMemoryTests(unittest.TestCase):
         self.assertEqual(context["artifact"]["status"], "working_draft")
         self.assertEqual([item["id"] for item in context["reference_media"]], [image_id])
         self.assertEqual(len(context["working_drafts"]), 1)
-        self.assertEqual(context["working_drafts"][0]["source_sha256"], review["output_sha256"])
-        self.assertEqual(context["working_drafts"][0]["content"], "Reviewed title\n100 × 10 + 40 × 8")
+        working = context["working_drafts"][0]
+        self.assertEqual(working["source_sha256"], review["output_sha256"])
+        self.assertEqual(working["content_sha256"], hashlib.sha256(working["content"].encode()).hexdigest())
+        self.assertEqual(working["content_format"], "article_markdown")
+        self.assertEqual(working["content"], "# Reviewed title\n\n## 阶梯计费\n\n100 × 10 + 40 × 8\n\n"
+                         "图 1｜满减看折前\n\n读图说明：折前一千三百二十元，实付一千二百二十元。\n\n"
+                         "## 资料来源\n\n[DeepSeek-R1 技术报告](<https://arxiv.org/abs/2501.12948>)")
         self.assertNotIn("content", task_context.context_summary(context)["working_drafts"][0])
         self.assertEqual([item["job_id"] for item in build_history(jobs, rework)["metadata"]["references"]], [original["id"]])
         for unowned in (other_room, other_project, wrong):
@@ -62,6 +73,34 @@ class TaskMemoryTests(unittest.TestCase):
             with self.assertRaises(HTTPException):
                 task_context.bind_revision_source(jobs, {**rework, **changes})
         self.assertEqual(task_context.task_records(jobs, {**rework, "group_context_mode": "fresh"}), [])
+
+    def test_saved_html_preserves_readable_links_and_excludes_unsafe_targets(self):
+        review = '''```html
+<article>
+<h4>
+  References
+</h4>
+<p>See <a href="http://example.org/paper(1)?v=2&amp;lang=en"><em>Paper</em> [1]</a> for details.</p>
+<p><a href="javascript:ignored">script scheme</a>, <a href="data:text/plain,ignored">data scheme</a>,
+<a href="//example.org">network path</a>, <a href="/paper">relative path</a>,
+<a href="https://user:secret@example.org/paper">credentials</a>, <a href="https://@example.org/empty">empty user</a>,
+<a href="https://example.org/control&#9;character">controls</a>, <a href="https://[broken">malformed URL</a>.</p>
+<svg><a href="https://example.org/svg">unreadable figure text</a></svg>
+<script>hidden script</script><style>hidden style</style><button>download</button><pre><code>source code</code></pre>
+<img src="https://example.org/remote.png">
+</article>
+```'''
+        job = {"result": {"delivery": {"steps": [dict(kind="model", status="complete", output=review,
+               output_sha256=hashlib.sha256(review.encode()).hexdigest())]}}}
+        content = task_context.saved_drafts(job)[0]["content"]
+        self.assertEqual(content, "#### References\n\nSee [Paper \\[1\\]](<http://example.org/paper(1)?v=2&lang=en>) for details.\n\n"
+                         "script scheme, data scheme, network path, relative path, credentials, empty user, controls, malformed URL.")
+
+    def test_saved_html_with_no_readable_article_does_not_restore_raw_html(self):
+        review = "```html\n<article><script>hidden</script><svg>hidden figure</svg></article>\n```"
+        job = {"result": {"delivery": {"steps": [dict(kind="model", status="complete", output=review,
+               output_sha256=hashlib.sha256(review.encode()).hexdigest())]}}}
+        self.assertEqual(task_context.saved_drafts(job), [])
 
     def test_short_rework_without_existing_work_requires_a_draft_before_generation(self):
         request = turn(1, "I couldn't see any text and the picture ,rework")

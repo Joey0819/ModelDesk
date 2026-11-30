@@ -26,6 +26,23 @@ def visibility_revision(goal):
     return bool(visibility and media and not replace)
 
 
+def display_only_revision(goal):
+    """Use restoration only when the whole request describes a display problem."""
+    value = goal.strip().lower().replace("’", "'")
+    english = (
+        r"(?:i\s+)?(?:can(?:not|n?'t)|could(?:\s+not|n't)|did(?:\s+not|n't)|(?:am\s+)?unable\s+to)\s+"
+        r"(?:see|view|read|open)\s+(?:(?:any|the|original|saved)\s+)*"
+        r"(?:text|article|body|draft|pictures?|images?|figures?|illustrations?)"
+        r"(?:\s+(?:and|or)\s+(?:(?:any|the|original|saved)\s+)*(?:text|article|body|draft|pictures?|images?|figures?|illustrations?))?"
+        r"(?:[\s,.!;]+(?:please\s+)?(?:rework|fix(?:\s+(?:it|the\s+display))?|restore(?:\s+(?:it|the\s+display))?))?[\s,.!]*"
+    )
+    chinese = (r"(?:我)?(?:看不到|没看到|无法(?:显示|查看|打开)|(?:没有|未)显示|不显示)"
+               r"(?:原文|正文|文章|文字|文本|图文|原图|配图|图片|插图)"
+               r"(?:(?:和|及|与|、)(?:原文|正文|文章|文字|文本|原图|配图|图片|插图))?"
+               r"(?:[\s，。！、]+(?:请)?(?:返工|修复显示|恢复显示|重新排版))?[\s，。！]*")
+    return visibility_revision(goal) and bool(re.fullmatch(english, value) or re.fullmatch(chinese, value))
+
+
 def retained_revision_images(job, memory, jobs, goal):
     """Pin verified source slots when the user asks to repair visibility."""
     from .delivery_media import store
@@ -39,6 +56,8 @@ def retained_revision_images(job, memory, jobs, goal):
     available = {asset["id"]: asset for asset in memory.get("reference_media", []) if asset.get("job_id") == source_id}
     original = [asset for asset in ((owner.get("result") or {}).get("delivery") or {}).get("media", [])
                 if asset.get("kind") == "image"]
+    if job.get("group_output_format") == "illustrated" and job.get("group_image_count", 2) != len(original):
+        return []
     verified = []
     for asset in original:
         reference = available.get(asset["id"], {})

@@ -301,21 +301,25 @@ class CoordinationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(delivery["status"], "complete", delivery["limitations"])
                 self.assertFalse(any(step["kind"] == "muse" for step in delivery["steps"]))
 
-    async def test_visibility_revision_observes_reused_images_without_sending_pixels_to_native_roles(self):
+    def visibility_revision_fixture(self, *, author_required=False):
         from PIL import Image
         from backend import delivery_media
         from backend.task_context import build_task_context
 
         writer, reader = self.job["group_team_snapshot"]["members"]
         writer["model"] = "agent:antigravity:gemini-4-writer"
+        writer["required"] = author_required
         layout = {"id": "layout", "kind": "model", "name": "排版者", "model": "agent:antigravity:gemini-4-layout", "role": "排版"}
         artist = {"id": "artist", "kind": "image", "name": "绘画者", "model": "gpt-image-test", "role": "绘图"}
         self.job["group_team_snapshot"]["members"] = [writer, layout, reader, artist]
         self.job["group_recipient_member_ids"] = ["writer", "layout", "reader", "artist"]
         title = "为什么现在的 AI 回答前要停顿几十秒"
-        original = f"# {title}\n\n推理模型在作答阶段分配计算资源，延迟与题目难度以及推理预算有关。"
+        original = (f"# {title}\n\n推理模型在作答阶段分配计算资源，延迟与题目难度以及推理预算有关。"
+                    "\n\n## 训练与作答\n\n图1｜左侧是训练投入，右侧是作答阶段追加的计算。"
+                    "\n\n## 阶梯计费核对\n\n图2｜前100件单价10元，后40件单价8元，合计1320元，再减100元得到1220元。")
         owner = {**self.job, "id": str(uuid.uuid4()), "created_at": "2026-11-22T09:00:00Z", "status": "complete",
-                 "prompt": "给本周公众号写一篇推理模型文章，包含两张配图", "external_source": {"platform": "routine"}}
+                 "prompt": "给本周公众号写一篇推理模型文章，包含两张配图", "external_source": {"platform": "routine"},
+                 "group_document_formats": ["html"], "group_document_layout": "article"}
         self.job.update(created_at="2026-11-30T09:00:00Z", group_context_mode="continue", group_output_format="auto",
                         group_coordinator_model="agent:antigravity:gemini-4-editor", group_revision_source_id=owner["id"],
                         models=[writer["model"], layout["model"], reader["model"], artist["model"], "agent:antigravity:gemini-4-editor"],
@@ -330,6 +334,12 @@ class CoordinationTests(unittest.IsolatedAsyncioTestCase):
         owner["result"] = {"delivery": {"status": "partial", "content": original, "title": title, "media": source_assets}}
         self.manager.jobs[owner["id"]] = owner
         self.job["_task_context"] = build_task_context(self.manager.jobs, self.job)
+        return reader, title, original, owner, source_assets, store
+
+    async def test_required_native_roles_receive_only_text_and_peer_observations(self):
+        from backend.document_delivery import DocumentStore
+
+        reader, title, original, _, source_assets, store = self.visibility_revision_fixture(author_required=True)
         final_body = (original + "\n\n{{media:role-illustrate-1}}\n\n图一：左侧是预训练投入，右侧是作答阶段追加的计算。"
                       "\n\n## 阶梯计费核对\n\n前100件单价10元，后40件单价8元，合计1320元，再减100元得到1220元。\n\n"
                       f"![图二：阶梯计费和满减]({source_assets[1]['url']})")
@@ -372,6 +382,7 @@ class CoordinationTests(unittest.IsolatedAsyncioTestCase):
             return "核对原稿与两张图片的顺序。", False
 
         with patch("backend.delivery_media.store", store), \
+             patch("backend.document_delivery.store", DocumentStore(Path(self.tmp.name).resolve() / "documents")), \
              patch("backend.antigravity_agent.run_antigravity_agent", side_effect=native), \
              patch("backend.media_providers.generate_image", AsyncMock()) as generate:
             delivery = (await self.run_delivery(provider))["delivery"]
@@ -386,6 +397,64 @@ class CoordinationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delivery["reviews"][0]["visual_input_asset_ids"], ids)
         self.assertEqual(delivery["steps"][2]["input_context"]["peer_observation_asset_ids"], ids)
         self.assertNotIn("base64,", json.dumps(delivery))
+
+    async def test_continue_after_native_planning_timeout_restores_saved_article_and_exports_verified_html(self):
+        from backend.document_delivery import DocumentStore
+
+        reader, title, original, owner, assets, store = self.visibility_revision_fixture()
+        document_store = DocumentStore(Path(self.tmp.name).resolve() / "documents")
+        with patch("backend.delivery_media.store", store), patch.object(coordination, "restore_display_plan", return_value=None), \
+             patch("backend.antigravity_agent.run_antigravity_agent", side_effect=coordination.AntigravityAgentError("计划超时")):
+            blocked = (await coordination.run(self.manager, copy.deepcopy(self.job)))["delivery"]
+        self.assertEqual((blocked["status"], blocked["steps"]), ("blocked", []))
+        self.job["status"] = "complete"
+        self.job["result"]["delivery"]["workflow"]["elapsed_seconds"] = 120
+        before = coordination.load_inputs(self.manager, self.job)
+
+        async def review(job, model, system, prompt, **kwargs):
+            self.assertEqual(model, reader["model"])
+            self.assertIn("交付审查者", system)
+            self.assertIn("已保存的原稿恢复", system)
+            self.assertIn("1220元", prompt.split("完整成品：\n")[-1])
+            self.assertEqual(len(kwargs["image_parts"]), 2)
+            return json.dumps({"goal_met": True, "missing_requirements": [], "checks": [
+                {"requirement_id": identifier, "met": True, "evidence_status": "verified", "reason": "原文和两张图可读"}
+                for identifier in ["body", "media-image"]]}), False
+
+        with patch("backend.groups.store.get", return_value={"team_snapshot": self.job["group_team_snapshot"]}), \
+             patch("backend.delivery_media.store", store), patch("backend.document_delivery.store", document_store), \
+             patch("backend.media_providers.generate_image", AsyncMock()) as generate, \
+             patch.object(group_delivery, "model_output", side_effect=review) as calls:
+            await coordination.continue_run(self.manager, self.job["id"], self.job["group_room_id"], None,
+                coordination.ContinueRequest(expected_revision=blocked["workflow"]["revision"]), transport())
+            await self.manager.tasks[self.job["id"]]
+        calls.assert_awaited_once()
+        generate.assert_not_awaited()
+        delivery = self.job["result"]["delivery"]
+        self.assertEqual(delivery["status"], "complete", delivery["limitations"])
+        self.assertEqual(coordination.load_inputs(self.manager, self.job), before)
+        self.assertEqual(delivery["title"], title)
+        self.assertTrue(all(paragraph in delivery["content"] for paragraph in original.split("\n\n")))
+        self.assertEqual(delivery["steps"], [])
+        self.assertNotIn("execution_model", delivery)
+        self.assertEqual(delivery["execution_source"], "platform")
+        self.assertEqual(delivery["restoration"]["source_job_id"], owner["id"])
+        self.assertEqual([item["sha256"] for item in delivery["media"]], [item["sha256"] for item in assets])
+        self.assertEqual(delivery["reviews"][0]["member_id"], reader["id"])
+        self.assertTrue(delivery["reviews"][0]["independent_model"])
+        self.assertEqual(delivery["reviews"][0]["visual_input_asset_ids"], [item["id"] for item in delivery["media"]])
+        receipt, raw = document_store.read(self.job, delivery["documents"][0]["id"])
+        self.assertEqual((receipt["format"], receipt["layout"]), ("html", "article"))
+        self.assertEqual(raw.count(b"<img "), 2)
+        self.assertIn("1220元", raw.decode())
+
+    def test_display_only_fast_path_rejects_substantive_edits(self):
+        from backend.coordination_visual import display_only_revision
+
+        self.assertTrue(display_only_revision("I couldn't see any text and the picture ,rework"))
+        self.assertTrue(display_only_revision("看不到正文和图片，请修复显示。"))
+        self.assertFalse(display_only_revision("I couldn't see any text and the picture, rewrite the ending."))
+        self.assertFalse(display_only_revision("看不到正文和图片，请换一个主题。"))
 
     async def test_native_dispatch_preserves_each_roles_video_quota(self):
         self.job.update(group_output_format="auto", group_media_provider="muse")

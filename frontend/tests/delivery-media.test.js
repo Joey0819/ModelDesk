@@ -25,10 +25,10 @@ function job(media = [asset()], extra = {}) {
 }
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const compiled = buildSync({ stdin: { contents: 'export {GroupDeliveryProgress} from "./src/components/GroupWorkspace.jsx"; export {MediaDelivery,DeliveryMediaProgress} from "./src/components/MediaDelivery.jsx"; export {default as ArtifactPanel} from "./src/components/ArtifactPanel.jsx"; export {default as DeliveryOutputOptions,MediaCapabilityStatus} from "./src/components/DeliveryOutputOptions.jsx";', resolveDir: root }, bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', write: false, external: ['react', 'react/jsx-runtime'], define: { 'import.meta.env': '{}' }, loader: { '.css': 'empty' } });
+const compiled = buildSync({ stdin: { contents: 'export {GroupDeliveryProgress,GroupTurn} from "./src/components/GroupWorkspace.jsx"; export {MediaDelivery,MediaMarkdown,DeliveryMediaProgress} from "./src/components/MediaDelivery.jsx"; export {default as ArtifactPanel} from "./src/components/ArtifactPanel.jsx"; export {default as DeliveryOutputOptions,MediaCapabilityStatus} from "./src/components/DeliveryOutputOptions.jsx";', resolveDir: root }, bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', write: false, external: ['react', 'react/jsx-runtime'], define: { 'import.meta.env': '{}' }, loader: { '.css': 'empty' } });
 const filename = path.join(root, 'tests/media-virtual.cjs');
 const module = new Module(filename); module.paths = Module._nodeModulePaths(path.dirname(filename)); module._compile(compiled.outputFiles[0].text, filename);
-const { GroupDeliveryProgress, MediaDelivery, DeliveryMediaProgress, ArtifactPanel, DeliveryOutputOptions, MediaCapabilityStatus } = module.exports;
+const { GroupDeliveryProgress, GroupTurn, MediaDelivery, MediaMarkdown, DeliveryMediaProgress, ArtifactPanel, DeliveryOutputOptions, MediaCapabilityStatus } = module.exports;
 const render = (component, props) => renderToStaticMarkup(React.createElement(component, props));
 
 test('managed media resolves on the paired phone API origin and retains exact job and project scope', () => {
@@ -77,6 +77,28 @@ test('media URLs reject foreign jobs, projects, external hosts, credentials and 
   }
   assert.equal(resolveManagedMediaUrl(image.url, { ...image, job_id: videoId }, job(), base), null);
   assert.equal(resolveManagedMediaUrl(image.url, { ...image, project_id: videoId }, job(), base), null);
+});
+
+test('group replies open the verified copy of a reused image and keep ordinary links on desktop and phone', () => {
+  const originalJob = '33333333-4444-5555-6666-777777777777';
+  const copy = asset(imageId, 'image', { source_task_id: originalJob, slot_id: `reused-${videoId}` });
+  const current = job([copy]);
+  const oldUrl = `/api/media/jobs/${originalJob}/assets/${videoId}/content?project_id=${projectId}`;
+  const foreign = oldUrl.replace(projectId, imageId);
+  const content = `![封面](${oldUrl}) [下载](${oldUrl}&download=1) ![其他项目](${foreign}) [旧链接](${foreign}) ![资料图](https://example.org/photo.png) [说明](https://example.org/info)`;
+  current.result.messages = [{ member_name: '作者', model: 'writer', content }];
+  const turn = render(GroupTurn, { job: current, room: {}, onOpenArtifacts() {} });
+  assert.ok(turn.includes(`src="${base}${copy.url}"`));
+  for (const apiBase of [base, phone]) {
+    const html = render(MediaMarkdown, { job: current, content, apiBase, allowExternalImages: true });
+    assert.ok(html.includes(`src="${apiBase}${copy.url}"`));
+    assert.ok(html.includes(`href="${apiBase}${copy.url}&amp;download=1"`));
+    assert.doesNotMatch(html, /src="\/api\/media\/|href="\/api\/media\/|delivery-media-gallery/);
+    assert.ok(!html.includes(foreign));
+    assert.match(html, /其他项目.*图片或视频尚未保存/);
+    assert.match(html, /src="https:\/\/example.org\/photo.png"/);
+    assert.match(html, /href="https:\/\/example.org\/info"/);
+  }
 });
 
 test('media manifest rejects missing integrity, active SVG, non-media files and duplicates', () => {

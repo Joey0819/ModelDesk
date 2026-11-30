@@ -7,7 +7,7 @@ import { API_BASE } from '../api-base';
 import { managedDeliveryMedia, mediaBundleUrl } from '../delivery-media';
 import { Icon, Markdown, AgentOutput } from './WorkbenchResults';
 import { CopyTextButton } from './ConversationActions';
-import { DeliveryMediaProgress, MediaDelivery } from './MediaDelivery';
+import { DeliveryMediaProgress, MediaDelivery, MediaMarkdown } from './MediaDelivery';
 import DocumentExportControl from './DocumentExportControl';
 import { canExportDocument, DOCUMENT_FORMATS, DOCUMENT_LAYOUTS, preparedDocuments } from '../document-export';
 import './ArtifactPanel.css';
@@ -48,6 +48,9 @@ function ArtifactPreview({ artifact, viewMode, diffTarget, job }) {
     );
   }
   const source = viewMode === 'source';
+  if (!source && artifact.kind === 'discussion' && effectiveJob?.mode === 'group') {
+    return <MediaMarkdown job={effectiveJob} content={artifact.content} allowExternalImages />;
+  }
   return <>
     {!source && artifact.video_url && (
       <div className="artifact-video-container">

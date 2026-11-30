@@ -33,27 +33,42 @@ export function DeliveryMediaProgress({ job, apiBase = API_BASE }) {
   </section></>;
 }
 
+function savedMediaLink(source, asset, job, apiBase) {
+  return resolveManagedMediaUrl(source, asset, job, apiBase) || resolveReusedMediaLink(source, asset, job, apiBase);
+}
+
+export function MediaMarkdown({ job, content, apiBase = API_BASE, media = managedDeliveryMedia(job, apiBase), allowExternalImages = false }) {
+  const resolveSource = (source, asset) => savedMediaLink(source, asset, job, apiBase);
+  const imageAsset = (source) => media.find((asset) => resolveSource(source, asset));
+  const transform = (url, key) => {
+    const asset = imageAsset(url);
+    if (asset) return key === 'src' ? asset.url : resolveSource(url, asset);
+    if (key === 'src' && !allowExternalImages) return undefined;
+    if (url.includes('/api/media/jobs/')) {
+      try {
+        const link = new URL(url, apiBase);
+        if (link.origin === new URL(apiBase).origin && link.pathname.startsWith('/api/media/jobs/')) return undefined;
+      } catch { return undefined; }
+    }
+    return defaultUrlTransform(url);
+  };
+  const renderImage = ({ src, alt, title }) => {
+    const asset = imageAsset(src);
+    if (asset) return <MediaPreview asset={{ ...asset, caption: alt || asset.caption }} />;
+    if (allowExternalImages && src) return <img src={src} alt={alt} title={title} loading="lazy" />;
+    return <span className="delivery-media-missing">{alt && <>{alt} · </>}图片或视频尚未保存，未加载未经确认的地址。</span>;
+  };
+  return <Markdown components={{ img: renderImage }} urlTransform={transform}>{content}</Markdown>;
+}
+
 /** Render rich output and downloads from this job's verified result records. */
 export function MediaDelivery({ job, content, apiBase = API_BASE }) {
   const media = managedDeliveryMedia(job, apiBase);
   const documents = managedWorkerDocuments(job, apiBase);
-  const resolveSource = (source, asset) => resolveManagedMediaUrl(source, asset, job, apiBase)
-    || resolveReusedMediaLink(source, asset, job, apiBase);
-  const embedded = embeddedMediaIds(content, media, resolveSource);
+  const embedded = embeddedMediaIds(content, media, (source, asset) => savedMediaLink(source, asset, job, apiBase));
   const remaining = media.filter((asset) => !embedded.has(asset.id));
-  const imageAsset = (source) => media.find((asset) => resolveSource(source, asset));
-  const transform = (url, key) => {
-    const asset = imageAsset(url);
-    if (key === 'src') return asset?.url || '';
-    if (asset) return resolveSource(url, asset);
-    return defaultUrlTransform(url);
-  };
-  const renderImage = ({ src, alt }) => {
-    const asset = imageAsset(src);
-    return asset ? <MediaPreview asset={{ ...asset, caption: alt || asset.caption }} /> : <span className="delivery-media-missing">图片或视频尚未保存，未加载未经确认的地址。</span>;
-  };
   return <div className="media-delivery">
-    <Markdown components={{ img: renderImage }} urlTransform={transform}>{content}</Markdown>
+    <MediaMarkdown job={job} content={content} apiBase={apiBase} media={media} />
     {remaining.length > 0 && <section className="delivery-media-gallery" aria-label="本次生成的图片与视频">{remaining.map((asset) => <figure key={asset.id}><MediaPreview asset={asset} /><figcaption>{label(asset)}</figcaption></figure>)}</section>}
     {media.length > 0 && <section className="delivery-originals" aria-label="下载原始图片与视频"><h3>本次生成的文件</h3><ul>{media.map((asset) => <li key={asset.id}><div><strong>{asset.name || label(asset)}</strong><span>{asset.provider}{asset.model && ` · ${asset.model}`} · {sizeLabel(asset.size)}</span></div><a href={asset.download_url} download={asset.name} aria-label={`下载原始${asset.kind === 'image' ? '图片' : '视频'} ${label(asset)}`}><Icon name="export" size={14} />下载原件</a></li>)}</ul></section>}
     {documents.length > 0 && <section className="delivery-originals" aria-label="下载 MCP 文档"><h3>已保存的 MCP 文档</h3><ul>{documents.map((document) => <li key={document.id}><div><strong>{document.filename}</strong><span>{sizeLabel(document.size)}</span></div><a href={document.download_url} download={document.filename} aria-label={`下载 MCP 文档 ${document.filename}`}><Icon name="export" size={14} />下载文档</a></li>)}</ul></section>}

@@ -13,7 +13,9 @@ import './TodoBoardTheme.css';
 
 const PRIORITY_LABELS = { urgent: '紧急', high: '高', medium: '中', low: '低' };
 const STATUS_LABELS = Object.fromEntries(COLUMNS.map(({ id, label }) => [id, label]));
-const REFRESH_INTERVAL_MS = 8000;
+const ACTIVE_REFRESH_MS = 8000;
+const IDLE_REFRESH_MS = 50000;
+const RECENT_ACTIVITY_MS = 7500;
 const DONE_COLLAPSE_LIMIT = 20;
 const ALL_SCOPE = { type: 'all' };
 const PERSONAL = '__personal__';
@@ -353,17 +355,52 @@ export default function TodoBoard({
     return () => { listRequest.current?.abort(); };
   }, [loadTasks]);
 
+  const lastActivityRef = useRef(0);
+  const hasInProgressTasks = tasks.some(sourceInProgress);
+
   useEffect(() => {
-    const refresh = () => {
-      if (!document.hidden && !dragIdRef.current && !mutationPending.current) loadTasks({ background: true });
+    lastActivityRef.current = Date.now();
+    let disposed = false;
+    let timer = null;
+    const isActiveWindow = () => hasInProgressTasks || (Date.now() - lastActivityRef.current) < RECENT_ACTIVITY_MS;
+    const schedule = () => {
+      clearTimeout(timer);
+      if (disposed) return;
+      timer = setTimeout(() => {
+        if (disposed) return;
+        if (document.visibilityState !== 'hidden' && !dragIdRef.current && !mutationPending.current) {
+          loadTasks({ background: true });
+        }
+        schedule();
+      }, isActiveWindow() ? ACTIVE_REFRESH_MS : IDLE_REFRESH_MS);
     };
-    const timer = setInterval(refresh, REFRESH_INTERVAL_MS);
-    document.addEventListener('visibilitychange', refresh);
+    const onActivity = () => {
+      const wasIdle = !isActiveWindow();
+      lastActivityRef.current = Date.now();
+      if (wasIdle) schedule();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !dragIdRef.current && !mutationPending.current) {
+        lastActivityRef.current = Date.now();
+        loadTasks({ background: true });
+        schedule();
+      }
+    };
+    schedule();
+    document.addEventListener('visibilitychange', onVisibility);
+    const board = boardRef.current;
+    board?.addEventListener('pointerdown', onActivity);
+    board?.addEventListener('keydown', onActivity);
+    board?.addEventListener('change', onActivity);
     return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      board?.removeEventListener('pointerdown', onActivity);
+      board?.removeEventListener('keydown', onActivity);
+      board?.removeEventListener('change', onActivity);
     };
-  }, [loadTasks]);
+  }, [loadTasks, hasInProgressTasks]);
 
   const filtered = filterTasks(tasks, { search, priority: priorityFilter, source: sourceFilter, showDone, showArchived, scope });
   const grouped = groupByStatus(filtered);

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { museApi } from '../muse-api';
+import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import { REMOTE_CLIENT } from '../api-base';
 import { groupDispatchIntentMatches } from '../group-state';
 import useGroupDispatch from '../hooks/useGroupDispatch';
@@ -113,7 +114,11 @@ function ScopedMuseDesktopPanel({ projectId, roomId, onUseReply }) {
   const canDispatch = Boolean(prompt.trim() && !busy && !dispatch.busy && !pending && readiness.ready && !REMOTE_CLIENT);
   const canRetry = pending && !accepted && !busy && !dispatch.busy && !REMOTE_CLIENT;
   useEffect(() => { alive.current = true; checkConnection(); return () => { alive.current = false; }; }, [checkConnection]);
-  useEffect(() => { refresh(); const timer = setInterval(refresh, hasMonitoring ? 2500 : 8000); return () => clearInterval(timer); }, [refresh, hasMonitoring]);
+  useAdaptivePoll(refresh, {
+    active: hasMonitoring || Boolean(pending),
+    activeMs: hasMonitoring ? 2500 : 4000,
+    idleMs: 60000,
+  });
   useEffect(() => {
     localStorage.setItem(museDraftKey(projectId, roomId), JSON.stringify({ prompt, taskId }));
     if (appliedDispatch) acknowledge(appliedDispatch);

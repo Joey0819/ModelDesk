@@ -3,12 +3,13 @@ import asyncio
 from contextlib import suppress
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 from tempfile import TemporaryDirectory
 
 from . import antigravity_agent
-from .gateway_catalog import atomic_write
 from .model_catalog import model_capability
 
 DEFAULT_ID = "agent:antigravity"
@@ -18,6 +19,19 @@ CACHE = Path(__file__).resolve().parents[1] / "data" / "antigravity-agent-catalo
 MAX_BYTES = 128 * 1024
 REFRESH_LOCK = asyncio.Lock()
 GEMINI_SLUG = re.compile(r"gemini-[a-z0-9][a-z0-9._-]{0,94}")
+
+
+def atomic_write(path, data, mode=0o600):
+    fd, name = tempfile.mkstemp(prefix=".catalog-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            os.fchmod(fd, mode)
+            output.write(data)
+            output.flush()
+            os.fsync(fd)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def is_agent_id(identifier):

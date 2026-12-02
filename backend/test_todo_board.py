@@ -702,6 +702,66 @@ class TodoBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raw["tasks"][0]["title"], "持久化测试")
         self.assertEqual(raw["schema_version"], 2)
 
+    async def test_repair_archives_child_group_and_muse_cards_without_touching_standalone(self):
+        from backend.todo_sync import sync_task
+
+        project_id, room_id, parent_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        child_group_id = str(uuid.uuid4())
+        manual_handoff_id = str(uuid.uuid4())
+        child_muse_id = str(uuid.uuid4())
+        standalone_muse_id = str(uuid.uuid4())
+
+        group_dir = Path(self._tmpdir.name) / "group-tasks"
+        muse_dir = Path(self._tmpdir.name) / "muse"
+        group_dir.mkdir(parents=True, exist_ok=True)
+        muse_dir.mkdir(parents=True, exist_ok=True)
+
+        (group_dir / f"{child_group_id}.json").write_text(json.dumps({
+            "id": child_group_id, "parent_job_id": parent_id, "project_id": project_id, "room_id": room_id,
+        }), encoding="utf-8")
+        (group_dir / f"{manual_handoff_id}.json").write_text(json.dumps({
+            "id": manual_handoff_id, "parent_job_id": None, "source_run_id": parent_id,
+            "project_id": project_id, "room_id": room_id,
+        }), encoding="utf-8")
+        (muse_dir / f"{child_muse_id}.json").write_text(json.dumps({
+            "id": child_muse_id, "parent_job_id": parent_id, "project_id": project_id, "room_id": room_id,
+        }), encoding="utf-8")
+        (muse_dir / f"{standalone_muse_id}.json").write_text(json.dumps({
+            "id": standalone_muse_id, "parent_job_id": None, "project_id": project_id, "room_id": room_id,
+        }), encoding="utf-8")
+
+        sync_task("workbench", parent_id, title="Parent run", status="complete", project_id=project_id, room_id=room_id)
+        sync_task("group", child_group_id, title="Child group step", status="complete", project_id=project_id,
+                  room_id=room_id, result_ref={"kind": "group_agent", "id": child_group_id,
+                                               "project_id": project_id, "room_id": room_id, "source_run_id": parent_id})
+        sync_task("group", manual_handoff_id, title="Manual handoff", status="complete", project_id=project_id,
+                  room_id=room_id, result_ref={"kind": "group_agent", "id": manual_handoff_id,
+                                               "project_id": project_id, "room_id": room_id, "source_run_id": parent_id})
+        sync_task("muse", child_muse_id, title="Child muse step", status="complete", project_id=project_id, room_id=room_id)
+        sync_task("muse", standalone_muse_id, title="Standalone muse", status="complete", project_id=project_id, room_id=room_id)
+
+        jobs = {parent_id: {"id": parent_id, "mode": "group", "status": "complete", "group_delivery_mode": "auto",
+                            "project_id": project_id, "group_room_id": room_id,
+                            "result": {"delivery": {"status": "partial"}}}}
+        with (
+            patch.object(todo_board, "GROUP_TASKS_DIR", group_dir),
+            patch.object(todo_board, "MUSE_TASKS_DIR", muse_dir),
+        ):
+            todo_board.repair_workbench_delivery_cards(jobs)
+
+        all_cards = todo_board._load_board()["tasks"]
+        self.assertEqual(len(all_cards), 5)  # Non-destructive soft-archive.
+        by_key = {(c["external_source"]["platform"], c["external_source"]["task_id"]): c for c in all_cards}
+        self.assertTrue(by_key[("group", child_group_id)]["archived"])
+        self.assertFalse(by_key[("group", child_group_id)]["source_active"])
+        self.assertTrue(by_key[("muse", child_muse_id)]["archived"])
+        self.assertFalse(by_key[("muse", child_muse_id)]["source_active"])
+        # Standalone and manual handoff cards stay active.
+        self.assertFalse(by_key[("group", manual_handoff_id)]["archived"])
+        self.assertFalse(by_key[("muse", standalone_muse_id)]["archived"])
+        self.assertFalse(by_key[("workbench", parent_id)]["archived"])
+        self.assertEqual(by_key[("workbench", parent_id)]["status"], "review")
+
 
 if __name__ == "__main__":
     unittest.main()

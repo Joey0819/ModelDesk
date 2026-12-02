@@ -395,6 +395,8 @@ class MuseManager:
     def _sync_to_todo(self, task):
         if not self._todo_sync_enabled or not (task.get("project_id") or task.get("room_id")):
             return
+        if task.get("parent_job_id"):
+            return
         from .todo_sync import muse_card, sync_task
         card = muse_card(task)
         if self._todo_synced.get(task["id"]) == card["status"]:

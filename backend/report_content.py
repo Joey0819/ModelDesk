@@ -1,6 +1,7 @@
 """Project safely packaged prose HTML into the existing Markdown pipeline."""
 import re
 import string
+from urllib.parse import quote
 
 from lxml import etree, html
 from markdown_it import MarkdownIt
@@ -32,9 +33,14 @@ def _code(value, block=False):
     return f"\n\n{fence}\n{value.strip(chr(10))}\n{fence}\n\n" if block else f"{fence} {value} {fence}"
 
 
-def _media_urls(job, delivery):
-    from .delivery_media import _urls
+def _asset_urls(job_id, project_id, asset_id):
+    content = f"/api/media/jobs/{job_id}/assets/{asset_id}/content"
+    if project_id is not None:
+        content += "?project_id=" + quote(project_id)
+    return content, content + ("&" if "?" in content else "?") + "download=1"
 
+
+def _media_urls(job, delivery):
     # The generated link is always rebuilt from this job's own manifest. Normal
     # ownership and byte verification still happen in the renderer/download API.
     identifier = r"[0-9a-f-]{36}"
@@ -46,7 +52,7 @@ def _media_urls(job, delivery):
             if isinstance(asset, dict) and asset.get("kind") in {"image", "video"}
             and asset.get("job_id") == job_id and asset.get("project_id") == project_id
             and re.fullmatch(identifier, asset.get("id") or "")
-            for url in _urls(job_id, project_id, asset["id"])}
+            for url in _asset_urls(job_id, project_id, asset["id"])}
 
 
 def _markdown(node, media):

@@ -21,7 +21,8 @@ import { groupApi } from './group-api';
 import { groupTaskApi } from './group-task-api';
 import { autonomyApi } from './autonomy-api';
 import { checkAutonomyTarget, scopedAutonomyTasks } from './autonomy-state';
-import { applyEvent, hydrateJob } from './workbench-state';
+import { applyEvent, hydrateJob, jobOutcomeStatus } from './workbench-state';
+import { useAdaptivePoll } from './hooks/useAdaptivePoll';
 import { Icon, Markdown, JobOutput, ResultProvenance, StagePending } from './components/WorkbenchResults';
 import ProjectWorkspace from './components/ProjectWorkspace';
 import ProjectProvider from './components/ProjectProvider';
@@ -41,20 +42,18 @@ import ContextAttachments from './components/ContextAttachments';
 import ArtifactPanel from './components/ArtifactPanel';
 import CommandPalette from './components/CommandPalette';
 import { CopyTextButton } from './components/ConversationActions';
-import { SESSION_KEY, DRAFT_KEY, WORKSPACE_KEY, sessionFor, readConversationWorkspaces, readSessions, readConversationDrafts, conversationDraft, sourceSelection, conversationPreferences, restoredSession, conversationGroups, previousTurns, taskTitle } from './workbench-sessions';
+import { SESSION_KEY, DRAFT_KEY, WORKSPACE_KEY, readUiPrefs, writeUiPref, sessionFor, readConversationWorkspaces, readSessions, readConversationDrafts, conversationDraft, sourceSelection, conversationPreferences, restoredSession, conversationGroups, previousTurns, taskTitle } from './workbench-sessions';
 import { EMPTY_CONTEXT, contextErrors, jobContext } from './platform-settings';
 import './App.css';
 import './components/PlatformTheme.css';
 import './WorkbenchShell.css';
 
-const STATUS_LABELS = { queued: '等待开始', running: '运行中', complete: '已完成', completed: '已完成', failed: '失败', error: '失败', cancelled: '已停止', interrupted: '已中断' };
+const STATUS_LABELS = { queued: '等待开始', running: '运行中', complete: '已完成', completed: '已完成', partial: '部分完成', blocked: '受阻', failed: '失败', error: '失败', cancelled: '已停止', interrupted: '已中断' };
 const active = (job) => ['queued', 'running'].includes(job?.status);
-const TODO_SCOPE_KEY = 'modeldesk.todo.scope';
-const TODO_SOURCE_KEY = 'modeldesk.todo.source';
 
 function savedTodoScope() {
   try {
-    const scope = JSON.parse(localStorage.getItem(TODO_SCOPE_KEY));
+    const scope = readUiPrefs(localStorage).todoScope;
     if (scope?.type === 'personal') return { type: 'personal' };
     if (scope?.type === 'project' && typeof scope.projectId === 'string') return scope;
     if (scope?.type === 'room' && typeof scope.roomId === 'string' && (scope.projectId === null || typeof scope.projectId === 'string')) return scope;
@@ -96,7 +95,7 @@ function ModelDeskWorkspace() {
   const platformView = workspace === 'platform';
   const [todoScope, setTodoScope] = useState(savedTodoScope);
   const [todoSource, setTodoSource] = useState(() => {
-    const saved = localStorage.getItem(TODO_SOURCE_KEY);
+    const saved = readUiPrefs(localStorage).todoSource;
     return Object.hasOwn(TODO_SOURCES, saved) ? saved : '';
   });
   const [todoRoomCatalog, setTodoRoomCatalog] = useState({ rooms: [], loading: true, error: '' });
@@ -120,7 +119,7 @@ function ModelDeskWorkspace() {
   const [jobId, setJobId] = useState(() => bootSession.job_id || null);
   const [job, setJob] = useState(null);
   const [models, setModels] = useState(bootPreferences.models);
-  const [reviewModels, setReviewModels] = useState(() => { try { return conversationPreferences({ models: JSON.parse(localStorage.getItem('modeldesk.reviewModels') || '[]') }).models; } catch { return []; } });
+  const [reviewModels, setReviewModels] = useState(() => conversationPreferences({ models: readUiPrefs(localStorage).reviewModels }).models);
   const [chairman, setChairman] = useState(bootPreferences.chairman);
   const [rounds, setRounds] = useState(bootPreferences.rounds);
   const [systemPrompt, setSystemPrompt] = useState(bootPreferences.system_prompt);
@@ -144,9 +143,9 @@ function ModelDeskWorkspace() {
   const [refreshing, setRefreshing] = useState(false);
   const [historyQuery, setHistoryQuery] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [rememberConversation, setRememberConversation] = useState(() => localStorage.getItem('modeldesk.conversationMemory') !== 'off');
-  const [artifactsOpen, setArtifactsOpen] = useState(() => localStorage.getItem('modeldesk.artifactsOpen') !== 'off');
-  const [artifactWidth, setArtifactWidth] = useState(() => Math.max(320, Math.min(Math.max(320, Math.min(680, window.innerWidth - 744)), Number(localStorage.getItem('modeldesk.artifactWidth')) || 420)));
+  const [rememberConversation, setRememberConversation] = useState(() => readUiPrefs(localStorage).conversationMemory !== false);
+  const [artifactsOpen, setArtifactsOpen] = useState(() => readUiPrefs(localStorage).artifactsOpen !== false);
+  const [artifactWidth, setArtifactWidth] = useState(() => Math.max(320, Math.min(Math.max(320, Math.min(680, window.innerWidth - 744)), Number(readUiPrefs(localStorage).artifactWidth) || 420)));
   const [artifactJob, setArtifactJob] = useState(null);
   const [projectTarget, setProjectTarget] = useState(null);
   const [mobileArtifactsOpen, setMobileArtifactsOpen] = useState(false);
@@ -167,8 +166,8 @@ function ModelDeskWorkspace() {
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const artifactRequest = useRef(0);
-  useEffect(() => { localStorage.setItem(TODO_SCOPE_KEY, JSON.stringify(todoScope)); }, [todoScope]);
-  useEffect(() => { localStorage.setItem(TODO_SOURCE_KEY, todoSource); }, [todoSource]);
+  useEffect(() => { writeUiPref('todoScope', todoScope, localStorage); }, [todoScope]);
+  useEffect(() => { writeUiPref('todoSource', todoSource, localStorage); }, [todoSource]);
   useEffect(() => {
     if (!todoView) return;
     let disposed = false;
@@ -249,7 +248,7 @@ function ModelDeskWorkspace() {
         setStatus((previous) => retainCatalogOnFailure(previous, current));
         if (!preferencesSet.current) {
           preferencesSet.current = true;
-          let saved = []; try { saved = sessionFor(sessionsRef.current, modeRef.current, projectScopeRef.current)?.preferences?.models?.length ? sessionFor(sessionsRef.current, modeRef.current, projectScopeRef.current).preferences.models : JSON.parse(localStorage.getItem('modeldesk.models') || '[]'); } catch { /* Ignore stale preferences. */ }
+          let saved = []; try { saved = sessionFor(sessionsRef.current, modeRef.current, projectScopeRef.current)?.preferences?.models?.length ? sessionFor(sessionsRef.current, modeRef.current, projectScopeRef.current).preferences.models : (readUiPrefs(localStorage).models || []); } catch { /* Ignore stale preferences. */ }
           setModels(initialModels(Array.isArray(saved) ? saved : [], current.models));
         }
       }
@@ -264,20 +263,31 @@ function ModelDeskWorkspace() {
   }, []);
 
   const refresh = useCallback(async () => {
-    const [current, [jobsResult, projectJobsResult]] = await Promise.all([
+    const [current, jobsResult] = await Promise.all([
       refreshStatus(),
-      Promise.allSettled([workbenchApi.listJobs(), activeProjectId ? workbenchApi.listJobs(activeProjectId) : Promise.resolve([])]),
+      workbenchApi.listJobs().then((value) => ({ status: 'fulfilled', value }), (reason) => ({ status: 'rejected', reason })),
     ]);
     if (jobsResult.status === 'fulfilled') {
       const globalJobs = Array.isArray(jobsResult.value) ? jobsResult.value : jobsResult.value.jobs || [];
-      const projectJobs = projectJobsResult.status === 'fulfilled' ? (Array.isArray(projectJobsResult.value) ? projectJobsResult.value : projectJobsResult.value.jobs || []) : [];
+      let projectJobs = [];
+      if (activeProjectId && globalJobs.length >= 100) {
+        try {
+          const scoped = await workbenchApi.listJobs(activeProjectId);
+          projectJobs = Array.isArray(scoped) ? scoped : scoped.jobs || [];
+        } catch { /* Keep global jobs if scoped fallback fails transiently. */ }
+      }
       setJobs([...new Map([...globalJobs, ...projectJobs].map((item) => [item.id, item])).values()]);
     }
     else setError(jobsResult.reason.message);
     return current;
   }, [activeProjectId, refreshStatus]);
 
-  useEffect(() => { refresh(); const timer = setInterval(refresh, 15000); return () => clearInterval(timer); }, [refresh]);
+  const hasActiveJobs = jobs.some(active);
+  useAdaptivePoll(refresh, {
+    active: hasActiveJobs || agentsView,
+    activeMs: hasActiveJobs ? 5000 : 15000,
+    idleMs: 60000,
+  });
   useEffect(() => {
     if (!jobId) return;
     let disposed = false; let source;
@@ -285,7 +295,7 @@ function ModelDeskWorkspace() {
       if (disposed) return;
       if (!MODES[loaded.mode]) { setJobId(null); return; }
       if ((loaded.project_id || null) !== projectScopeRef.current) return;
-      setJob(hydrateJob(loaded)); setStreamError(false); localStorage.setItem('modeldesk.lastJob', jobId);
+      setJob(hydrateJob(loaded)); setStreamError(false);
       const selectedMode = initialModeSet.current ? modeRef.current : loaded.mode;
       if (!initialModeSet.current) { setMode(loaded.mode); initialModeSet.current = true; }
       const workspace = workspacesRef.current[projectDraftKey(loaded.project_id, loaded.conversation_id || loaded.id)];
@@ -294,7 +304,7 @@ function ModelDeskWorkspace() {
       rememberSession(selectedMode, { job_id: loaded.id });
       preferencesSet.current = true;
       const restoredModels = saved.preferences.models.length ? saved.preferences.models : loaded.models;
-      setModels(restoredModels); localStorage.setItem('modeldesk.models', JSON.stringify(restoredModels));
+      setModels(restoredModels); writeUiPref('models', restoredModels, localStorage);
       setChairman(saved.preferences.chairman); setRounds(saved.preferences.rounds);
       setSystemPrompt(saved.preferences.system_prompt); setRoles(saved.preferences.roles); setContextTurns(saved.preferences.context_turns);
       setRelayPrompt(saved.preferences.relay_prompt);
@@ -309,7 +319,7 @@ function ModelDeskWorkspace() {
         if (['complete', 'error', 'cancelled'].includes(event.type)) { source.close(); workbenchApi.getJob(jobId).then((full) => { if (!disposed) setJob(hydrateJob(full)); }).catch(() => {}); refresh(); }
       };
       source.onerror = () => { if (!disposed) setStreamError(true); };
-    }).catch((failure) => { if (!disposed) { setError(failure.message); setJobId(null); localStorage.removeItem('modeldesk.lastJob'); } });
+    }).catch((failure) => { if (!disposed) { setError(failure.message); setJobId(null); } });
     return () => { disposed = true; source?.close(); streamRef.current = null; };
   }, [jobId, refresh, rememberSession]);
 
@@ -415,13 +425,13 @@ function ModelDeskWorkspace() {
     });
     return () => { if (typeof unsubscribe === 'function') unsubscribe(); };
   }, []);
-  const newTask = (nextMode) => { const target = typeof nextMode === 'string' && Object.hasOwn(MODES, nextMode) ? nextMode : mode; artifactRequest.current += 1; rememberSession(target, { job_id: null, draft: '' }); setJobId(null); setJob(null); setArtifactJob(null); setPrompt(''); setContext((previous) => ({ ...previous, attachment_ids: [] })); setError(''); setStreamError(false); localStorage.removeItem('modeldesk.lastJob'); inputRef.current?.focus(); };
+  const newTask = (nextMode) => { const target = typeof nextMode === 'string' && Object.hasOwn(MODES, nextMode) ? nextMode : mode; artifactRequest.current += 1; rememberSession(target, { job_id: null, draft: '' }); setJobId(null); setJob(null); setArtifactJob(null); setPrompt(''); setContext((previous) => ({ ...previous, attachment_ids: [] })); setError(''); setStreamError(false); inputRef.current?.focus(); };
   const openNewConversation = () => {
     focusNewConversation.current = workspace !== 'tools' || sidebarOpen || commandPaletteOpen;
     selectMode(mode);
     newTask(mode);
   };
-  const chooseModels = (next) => { setModels(next); localStorage.setItem('modeldesk.models', JSON.stringify(next)); };
+  const chooseModels = (next) => { setModels(next); writeUiPref('models', next, localStorage); };
   const tool = status?.tools?.[mode];
   const toolAvailable = typeof tool === 'boolean' ? tool : tool?.available !== false;
   const minimum = ['chat', 'crewai', 'camel_workforce', 'crewai_flow'].includes(mode) ? 1 : 2;
@@ -597,7 +607,7 @@ function ModelDeskWorkspace() {
     setMobileArtifactsOpen(false);
     if (!compactResults) {
       setArtifactsOpen(false);
-      localStorage.setItem('modeldesk.artifactsOpen', 'off');
+      writeUiPref('artifactsOpen', false, localStorage);
     }
   }, [compactResults]);
   const toggleArtifacts = useCallback(() => {
@@ -606,7 +616,7 @@ function ModelDeskWorkspace() {
     if (!previewJob) return;
     setArtifactsOpen(true);
     if (compactResults) setMobileArtifactsOpen(true);
-    else localStorage.setItem('modeldesk.artifactsOpen', 'on');
+    else writeUiPref('artifactsOpen', true, localStorage);
   }, [closeArtifacts, compactResults, groupResultShortcut, previewJob, previewVisible]);
   const toggleTheme = useCallback(() => {
     setTheme((current) => {
@@ -643,7 +653,7 @@ function ModelDeskWorkspace() {
   }, [toggleSidebarCollapsed, toggleArtifacts]);
   const resizeArtifacts = (event) => {
     event.preventDefault(); const initial = event.clientX; const width = artifactWidth;
-    const move = (pointer) => { const next = Math.max(320, Math.min(Math.max(320, Math.min(680, window.innerWidth - 744)), width + initial - pointer.clientX)); setArtifactWidth(next); localStorage.setItem('modeldesk.artifactWidth', String(next)); };
+    const move = (pointer) => { const next = Math.max(320, Math.min(Math.max(320, Math.min(680, window.innerWidth - 744)), width + initial - pointer.clientX)); setArtifactWidth(next); writeUiPref('artifactWidth', next, localStorage); };
     const done = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', done); };
     window.addEventListener('pointermove', move); window.addEventListener('pointerup', done, { once: true });
   };
@@ -743,7 +753,7 @@ function ModelDeskWorkspace() {
         </select>
       </div>
       <label className="history-search"><Icon name="search" size={15} /><input aria-label="搜索最近会话" value={historyQuery} onChange={(event) => setHistoryQuery(event.target.value)} placeholder="搜索任务或内容" /></label>
-      <div className="history-list">{history.length ? history.map((group) => <button key={group.id} className={`history-item ${group.jobs.some((item) => item.id === jobId) ? 'selected' : ''}`} onClick={() => selectJob(group.latest)} title={group.title}><span className="history-title">{group.title}</span><span className="history-meta"><span className={`history-status status-${group.latest.status}`}>{STATUS_LABELS[group.latest.status] || group.latest.status}</span><span>{group.jobs.length} 轮</span><time>{dateLabel(group.latest.created_at)}</time></span><small className="history-mode">{group.latest?.group_room_id ? '项目群聊' : group.modes.map((id) => MODES[id]?.label || id).join(' / ')}</small></button>) : <p className="history-empty">{historyQuery ? '没有找到匹配的会话。' : '会话会自动保存，随时回来继续。'}</p>}</div>
+      <div className="history-list">{history.length ? history.map((group) => { const outcome = jobOutcomeStatus(group.latest); return <button key={group.id} className={`history-item ${group.jobs.some((item) => item.id === jobId) ? 'selected' : ''}`} onClick={() => selectJob(group.latest)} title={group.title}><span className="history-title">{group.title}</span><span className="history-meta"><span className={`history-status status-${outcome}`}>{STATUS_LABELS[outcome] || outcome}</span><span>{group.jobs.length} 轮</span><time>{dateLabel(group.latest.created_at)}</time></span><small className="history-mode">{group.latest?.group_room_id ? '项目群聊' : group.modes.map((id) => MODES[id]?.label || id).join(' / ')}</small></button>; }) : <p className="history-empty">{historyQuery ? '没有找到匹配的会话。' : '会话会自动保存，随时回来继续。'}</p>}</div>
       <div className="sidebar-footer"><button className="phone-connect" type="button" onClick={() => { setRemotePanel(true); setSidebarOpen(false); }}><Icon name="phone" size={17} /><span>{REMOTE_CLIENT ? '远程连接' : '手机连接'}</span><Icon name="chevron" size={13} /></button><button className="theme-toggle" onClick={toggleTheme}><span><Icon name={theme === 'light' ? 'moon' : 'sun'} size={14} />{theme === 'light' ? '切换深色模式' : '切换浅色模式'}</span><small>{theme === 'light' ? '浅色' : '深色'}</small></button><div className="gateway-indicator"><span className={`status-dot ${status?.gateway?.online ? 'online' : 'offline'}`} /><strong>{status ? status.gateway?.online ? '本地网关已连接' : '本地网关未连接' : '正在检查连接'}</strong></div><span>认证信息保留在本机</span><button onClick={() => openAgentSettings("connections")}>模型与 API 连接<Icon name="settings" size={14} /></button></div>
     </aside>
     <div className="modeldesk-main" ref={mainRef} inert={sidebarOpen}>
@@ -753,7 +763,7 @@ function ModelDeskWorkspace() {
           <button type="button" className="subtle-button" onClick={() => setCommandPaletteOpen(true)} title="打开快捷命令面板 (⌘K)"><Icon name="search" size={14} />快捷跳转 ⌘K</button>
         </div>
       )}
-      <ProjectHub showProjectBar={!todoView} onOpenTodo={openProjectTodo} status={status} onOpenFeishu={() => openAgentSettings('feishu')} onOpenAutonomyTask={openAutonomyTask} jobs={jobs} attachmentIds={(groupsView ? groupContext : context).attachment_ids} onAttachmentIds={(ids) => (groupsView ? setGroupContext : setContext)((previous) => ({ ...previous, attachment_ids: ids }))} includeShared={(groupsView ? groupContext : context).include_project_assets} onIncludeShared={(enabled) => (groupsView ? setGroupContext : setContext)((previous) => ({ ...previous, include_project_assets: enabled }))} onOpenJob={selectJob} onOpenReview={(id) => openProjects({ project_id: id })} /><div className={`workspace-shell ${artifactsOpen && previewJob ? 'artifacts-visible' : ''} ${previewJob && artifactsOpen && mobileArtifactsOpen ? 'mobile-artifacts-open' : ''}`} style={{ '--artifact-width': `${artifactWidth}px` }}><>{agentsView ? <AgentSettings key={`${activeProjectId || "unassigned"}:${agentSettingsSection}`} initialSection={agentSettingsSection} status={status} models={models} onOpenNavigation={openNavigation} onOpenGroups={openGroups} onOpenGroupRoom={openGroupRoom} onStartGroup={openGroupWithTeam} onOpenFeishuTodo={openFeishuTodo} onOpenLibrary={() => openPlatform("agents")} onRefresh={refresh} /> : groupsView ? <GroupWorkspace onOpenTodo={openRoomTodo} onOpenAgentSettings={openAgentSettings} key={`${activeProjectId || "unassigned"}:${scopedGroupTarget?.navigationId || "saved"}`} initialRoomId={scopedGroupTarget?.roomId} initialJob={scopedGroupTarget?.initialJob} focusMessage={scopedGroupTarget?.focusMessage} initialTeam={scopedGroupTarget?.initialTeam} renderIntegration={(props) => hostIsMacos(status) ? (REMOTE_CLIENT ? <p className="group-remote-muse-note">Muse 原生窗口操作请在{machineShort(status)}完成。项目讨论与 Agent 任务可在此继续。</p> : <MuseDesktopPanel key={`${props.projectId || "unassigned"}:${props.roomId}`} {...props} />) : <p className="group-remote-muse-note">Muse 原生窗口操作仅在 Mac 上可用；当前主机不是 Mac。项目讨论与 Agent 任务可在此继续。</p>} status={status} models={models} context={groupContext} onContextChange={setGroupContext} onOpenNavigation={openNavigation} onOpenProjects={() => openProjects({ project_id: activeProjectId })} onOpenArtifacts={showMissionArtifact} onClearArtifacts={clearMissionArtifact} artifactsVisible={previewVisible} onCloseArtifacts={closeArtifacts} onResultShortcutChange={registerGroupResultShortcut} onToggleArtifacts={toggleArtifacts} /> : missionView ? <MissionWorkspace key={activeProjectId || 'unassigned'} status={status} models={models} onModelsChange={setModels} context={context} onContextChange={setContext} jobs={scopedJobs} onOpenNavigation={openNavigation} onOpenProjects={() => openProjects({ project_id: activeProjectId })} onOpenArtifacts={showMissionArtifact} onClearArtifacts={clearMissionArtifact} artifactsVisible={previewVisible} onCloseArtifacts={closeArtifacts} onResultShortcutChange={registerGroupResultShortcut} onToggleArtifacts={toggleArtifacts} /> : todoView ? <TodoBoard
+      <ProjectHub showProjectBar={!todoView} onOpenTodo={openProjectTodo} status={status} onOpenFeishu={() => openAgentSettings('feishu')} onOpenAutonomyTask={openAutonomyTask} jobs={jobs} attachmentIds={(groupsView ? groupContext : context).attachment_ids} onAttachmentIds={(ids) => (groupsView ? setGroupContext : setContext)((previous) => ({ ...previous, attachment_ids: ids }))} includeShared={(groupsView ? groupContext : context).include_project_assets} onIncludeShared={(enabled) => (groupsView ? setGroupContext : setContext)((previous) => ({ ...previous, include_project_assets: enabled }))} onOpenJob={selectJob} onOpenReview={(id) => openProjects({ project_id: id })} /><div className={`workspace-shell ${artifactsOpen && previewJob ? 'artifacts-visible' : ''} ${previewJob && artifactsOpen && mobileArtifactsOpen ? 'mobile-artifacts-open' : ''}`} style={{ '--artifact-width': `${artifactWidth}px` }}><>{agentsView ? <AgentSettings key={`${activeProjectId || "unassigned"}:${agentSettingsSection}`} initialSection={agentSettingsSection} status={status} models={models} onOpenNavigation={openNavigation} onOpenGroups={openGroups} onOpenGroupRoom={openGroupRoom} onStartGroup={openGroupWithTeam} onOpenFeishuTodo={openFeishuTodo} onOpenLibrary={() => openPlatform("agents")} onRefresh={refresh} /> : groupsView ? <GroupWorkspace onOpenTodo={openRoomTodo} onOpenAgentSettings={openAgentSettings} key={`${activeProjectId || "unassigned"}:${scopedGroupTarget?.navigationId || "saved"}`} initialRoomId={scopedGroupTarget?.roomId} initialJob={scopedGroupTarget?.initialJob} focusMessage={scopedGroupTarget?.focusMessage} initialTeam={scopedGroupTarget?.initialTeam} renderIntegration={(props) => hostIsMacos(status) ? (REMOTE_CLIENT ? <p className="group-remote-muse-note">Muse 原生窗口操作请在{machineShort(status)}完成。项目讨论与 Agent 任务可在此继续。</p> : <MuseDesktopPanel key={`${props.projectId || "unassigned"}:${props.roomId}`} {...props} />) : <p className="group-remote-muse-note">Muse 原生窗口操作仅在 Mac 上可用；当前主机不是 Mac。项目讨论与 Agent 任务可在此继续。</p>} status={status} models={models} context={groupContext} onContextChange={setGroupContext} onOpenNavigation={openNavigation} onOpenProjects={() => openProjects({ project_id: activeProjectId })} onOpenArtifacts={showMissionArtifact} onClearArtifacts={clearMissionArtifact} artifactsVisible={previewVisible} onCloseArtifacts={closeArtifacts} onResultShortcutChange={registerGroupResultShortcut} onToggleArtifacts={toggleArtifacts} /> : missionView ? <MissionWorkspace key={activeProjectId || 'unassigned'} status={status} models={models} onModelsChange={setModels} context={context} onContextChange={setContext} jobs={scopedJobs} onOpenNavigation={openNavigation} onOpenGroups={openGroups} onOpenProjects={() => openProjects({ project_id: activeProjectId })} onOpenArtifacts={showMissionArtifact} onClearArtifacts={clearMissionArtifact} onToggleArtifacts={toggleArtifacts} /> : todoView ? <TodoBoard
         projects={projectHub.projects}
         rooms={todoRoomCatalog.rooms}
         roomsLoading={todoRoomCatalog.loading}
@@ -768,7 +778,7 @@ function ModelDeskWorkspace() {
         onOpenResult={openTodoResult}
         onOpenNavigation={openNavigation}
         headerActions={<AutonomyTaskCenter key={activeProjectId || 'unassigned'} projectId={activeProjectId} projectName={projectHub.activeProject?.name} onOpenTask={openAutonomyTask} onOpenFeishu={() => openAgentSettings('feishu')} status={status} />}
-      /> : platformView ? <PlatformWorkspace key={platformSection} section={platformSection} onSection={openPlatform} agentTab={platformAgentTab} onAgentTab={setPlatformAgentTab} status={status} jobs={scopedJobs} models={models} context={context} onContextChange={setContext} onUsePrompt={usePrompt} onUseAgent={useAgent} onRunJob={onPlatformRun} onOpenArtifacts={(next) => { artifactRequest.current += 1; setArtifactJob(hydrateJob(next)); setArtifactsOpen(true); setMobileArtifactsOpen(true); }} onAddReviewProject={openReviewRegistration} onPreviewProjectCode={activeProjectId ? () => openProjects({ project_id: activeProjectId }) : openReviewRegistration} onStartCollaboration={openMissions} onOpenJob={selectJob} onOpenNavigation={openNavigation} /> : projectView ? <ProjectWorkspace onOpenTodo={openProjectTodo} key={`${activeProjectId || 'default'}:${projectTarget?.review_id || 'latest'}`} addRequested={Boolean(projectTarget?.addRequested)} activeProjectId={activeProjectId} onSelectSharedProject={projectHub.selectProject} attachmentContext={context} onAttachmentContextChange={setContext} initialProjectId={activeProjectId} initialReviewId={projectTarget?.project_id === activeProjectId ? projectTarget.review_id : undefined} onOpenArtifacts={(next) => { artifactRequest.current += 1; setArtifactJob(hydrateJob(next)); setArtifactsOpen(true); setMobileArtifactsOpen(true); }} status={status} jobs={jobs} models={reviewModels.length ? reviewModels : models} onModelsChange={(next) => { setReviewModels(next); localStorage.setItem('modeldesk.reviewModels', JSON.stringify(next)); }} onRefresh={refresh} onOpenNavigation={openNavigation} /> : <main className="workspace">
+      /> : platformView ? <PlatformWorkspace key={platformSection} section={platformSection} onSection={openPlatform} agentTab={platformAgentTab} onAgentTab={setPlatformAgentTab} status={status} jobs={scopedJobs} models={models} context={context} onContextChange={setContext} onUsePrompt={usePrompt} onUseAgent={useAgent} onRunJob={onPlatformRun} onOpenArtifacts={(next) => { artifactRequest.current += 1; setArtifactJob(hydrateJob(next)); setArtifactsOpen(true); setMobileArtifactsOpen(true); }} onAddReviewProject={openReviewRegistration} onPreviewProjectCode={activeProjectId ? () => openProjects({ project_id: activeProjectId }) : openReviewRegistration} onStartCollaboration={openMissions} onOpenJob={selectJob} onOpenNavigation={openNavigation} /> : projectView ? <ProjectWorkspace onOpenTodo={openProjectTodo} key={`${activeProjectId || 'default'}:${projectTarget?.review_id || 'latest'}`} addRequested={Boolean(projectTarget?.addRequested)} activeProjectId={activeProjectId} onSelectSharedProject={projectHub.selectProject} attachmentContext={context} onAttachmentContextChange={setContext} initialProjectId={activeProjectId} initialReviewId={projectTarget?.project_id === activeProjectId ? projectTarget.review_id : undefined} onOpenArtifacts={(next) => { artifactRequest.current += 1; setArtifactJob(hydrateJob(next)); setArtifactsOpen(true); setMobileArtifactsOpen(true); }} status={status} jobs={jobs} models={reviewModels.length ? reviewModels : models} onModelsChange={(next) => { setReviewModels(next); writeUiPref('reviewModels', next, localStorage); }} onRefresh={refresh} onOpenNavigation={openNavigation} /> : <main className="workspace">
       <header className="workspace-header conversation-header">
         <div className="header-title">
           <button type="button" className="mobile-menu icon-button" aria-label="打开导航" onClick={openNavigation}><Icon name="menu" /></button>
@@ -781,7 +791,7 @@ function ModelDeskWorkspace() {
           <ConversationMoreActions job={job} status={status} refreshing={refreshing} canSavePrompt={Boolean(prompt.trim())} onRefresh={manualRefresh} onConnections={() => openAgentSettings('connections')} onSavePrompt={savePrompt} />
         </div>
       </header>
-      <div className="context-toolbar"><label className="conversation-memory"><input type="checkbox" checked={rememberConversation} disabled={running || starting} onChange={(event) => { setRememberConversation(event.target.checked); localStorage.setItem('modeldesk.conversationMemory', event.target.checked ? 'on' : 'off'); }} /><Icon name="memory" size={16} /><span>{rememberConversation ? '会话记忆已开启' : '本轮不引用历史'}</span></label><span className="conversation-turns">{job ? `${priorTurns.length + 1} 轮记录` : '新会话'}</span><button className="context-source-trigger" onClick={() => setSettingsOpen(!settingsOpen)}><Icon name="folder" size={15} />资料与工具{context.knowledge_ids.length + context.memory_ids.length + (context.snapshot_id ? 1 : 0) > 0 && <b>{context.knowledge_ids.length + context.memory_ids.length + (context.snapshot_id ? 1 : 0)}</b>}</button><button className="current-models" title={models.join(' + ')} onClick={() => { setSettingsOpen(true); setModelMenu(true); }} disabled={running || starting}>{models.length ? `${models.length} 个模型` : '选择模型'}<Icon name="chevron" size={14} /></button></div>
+      <div className="context-toolbar"><label className="conversation-memory"><input type="checkbox" checked={rememberConversation} disabled={running || starting} onChange={(event) => { setRememberConversation(event.target.checked); writeUiPref('conversationMemory', event.target.checked, localStorage); }} /><Icon name="memory" size={16} /><span>{rememberConversation ? '会话记忆已开启' : '本轮不引用历史'}</span></label><span className="conversation-turns">{job ? `${priorTurns.length + 1} 轮记录` : '新会话'}</span><button className="context-source-trigger" onClick={() => setSettingsOpen(!settingsOpen)}><Icon name="folder" size={15} />资料与工具{context.knowledge_ids.length + context.memory_ids.length + (context.snapshot_id ? 1 : 0) > 0 && <b>{context.knowledge_ids.length + context.memory_ids.length + (context.snapshot_id ? 1 : 0)}</b>}</button><button className="current-models" title={models.join(' + ')} onClick={() => { setSettingsOpen(true); setModelMenu(true); }} disabled={running || starting}>{models.length ? `${models.length} 个模型` : '选择模型'}<Icon name="chevron" size={14} /></button></div>
       {settingsOpen && <section className="workbench-settings" aria-label="协作设置"><div className="settings-heading"><strong>本会话设置</strong><span>默认配置即可开始，高级功能按需启用。</span><button className="icon-button" aria-label="收起协作设置" onClick={() => setSettingsOpen(false)}><Icon name="close" size={16} /></button></div>
       <section className="configuration-bar" aria-label="模型与任务设置"><div className="model-control"><span className="control-label">参与模型</span><ModelPicker label="选择参与模型" value={models} onChange={chooseModels} multiple disabled={running || starting} open={modelMenu} onOpenChange={setModelMenu} /></div>{mode === 'council' && <div className="inline-setting"><span>主席</span><ModelPicker label="Council 主席模型" value={chairman} onChange={setChairman} disabled={running} /></div>}{['camel', 'camel_workforce', 'group'].includes(mode) && <label className="inline-setting"><span>讨论轮数</span><select value={rounds} onChange={(e) => setRounds(Number(e.target.value))} disabled={running}>{[1, 2, 3, 4, 5, 6].map((n) => <option key={n} value={n}>{n} 轮</option>)}</select></label>}{roleMode && <span className="role-assignment">{configuration.agents.map((agent) => agent.role || '未命名角色').join(' / ')}，可编辑分工</span>}</section>
       <ContextAttachments mode={mode} value={context} onChange={setContext} jobs={jobs} disabled={running || starting} onOpenProjects={openProjects} />
@@ -793,9 +803,9 @@ function ModelDeskWorkspace() {
         {status && !status.gateway?.online && <div className="connection-warning"><strong>本地网关未连接</strong><span>请双击 ModelDesk 启动入口，再点击刷新。</span><button className="subtle-button" onClick={manualRefresh} disabled={refreshing}><Icon name="refresh" size={15} />刷新</button></div>}
         {!toolAvailable && <div className="connection-warning"><strong>{config.source} 暂不可用</strong><span>{tool?.reason || '请检查本地依赖与服务。'}</span></div>}
         {priorTurns.length > 0 && <section className="conversation-previous" aria-label="之前的会话">{loadedTurns.map((previous) => <details className="previous-turn" key={previous.id}><summary><Icon name="chat" size={15} /><span title={taskTitle(previous.prompt)}>{taskTitle(previous.prompt)}</span><small>{MODES[previous.mode]?.label || previous.mode}</small><Icon name="chevron" size={14} /></summary><div className="previous-turn-body"><div className="prompt-actions"><CopyTextButton text={previous.prompt} label="复制这条提问" /></div><Markdown>{previous.prompt}</Markdown><JobAttachments job={previous} /><button className="subtle-button" onClick={() => { setArtifactJob(previous); setArtifactsOpen(true); setMobileArtifactsOpen(true); }}>查看这轮成果</button><JobOutput job={previous} /></div></details>)}</section>}
-        {jobId && !job ? <StagePending text="正在读取保存的记录" running /> : job ? <article className="job-detail"><div className="prompt-heading"><span className="prompt-label">{job.mode === 'chat' ? '你的问题' : '任务要求'}</span><div className={`job-status status-${job.status}`}>{running && <span className="activity-dot" />}{STATUS_LABELS[job.status] || job.status}</div><time>{dateLabel(job.created_at)}</time></div><div className="prompt-text"><Markdown>{job.prompt}</Markdown><JobAttachments job={job} /><div className="prompt-actions"><CopyTextButton text={job.prompt} label="复制提问" /><button className="subtle-button" onClick={() => { setPrompt(job.prompt); inputRef.current?.focus(); }}>编辑再用</button></div></div>{running && <div className="run-progress"><span className="small-spinner" /><span>{lastLog || (mode === 'chat' ? '各模型正在独立回答，可随时停止' : mode === 'council' ? '正在执行独立回答、匿名评审与主席综合' : mode === 'group' ? '群聊模型正在依次阅读记录并发言' : '正在执行角色分工与协作')}</span></div>}{streamError && running && <div className="stream-warning">实时连接暂时中断，正在重连。后台任务继续运行。</div>}<WorkflowFailureNotice job={job} onPrepare={roleMode && !running ? prepareFailedTask : undefined} />{job.status === 'cancelled' && !['camel', 'crewai'].includes(job.mode) && <p className="result-note">任务已停止。已收到的内容保留在记录中。</p>}<JobOutput key={job.id} job={job} conversationView /><ResultProvenance job={job} /></article> : <div className="empty-workspace"><div className="workspace-illustration" aria-hidden="true"><div className="illustration-input"><span /><span /></div><div className="illustration-lines"><i /><i /></div><div className="illustration-responses"><div><b className="illustration-model">O</b><span /><span /><span /></div><div><b className="illustration-model gemini-mark">G</b><span /><span /><span /></div></div></div><h2>{mode === 'chat' ? '一个问题，多种思路' : mode === 'council' ? '让回答接受另一轮审视' : mode === 'camel' ? '把想法放进一场讨论' : mode === 'group' ? '让不同模型接着聊' : '把任务交给一个协作团队'}</h2><p>{config.description}</p><button className="example-prompt" onClick={() => { setPrompt(config.example); inputRef.current?.focus(); }}><span>试一试</span>{config.example}<Icon name="plus" size={17} /></button><div className="empty-flow">{mode === 'chat' ? <><span>统一提问</span><i /><span>同时回答</span><i /><span>并排比较</span></> : mode === 'council' ? <><span>独立回答</span><i /><span>匿名互评</span><i /><span>主席综合</span></> : mode === 'camel' ? <><span>研究员提出</span><i /><span>审稿人质询</span><i /><span>多轮完善</span></> : mode === 'group' ? <><span>共享话题</span><i /><span>依次接话</span><i /><span>多轮讨论</span></> : <><span>明确任务</span><i /><span>起草方案</span><i /><span>审查交付</span></>}</div></div>}
+        {jobId && !job ? <StagePending text="正在读取保存的记录" running /> : job ? <article className="job-detail"><div className="prompt-heading"><span className="prompt-label">{job.mode === 'chat' ? '你的问题' : '任务要求'}</span><div className={`job-status status-${jobOutcomeStatus(job)}`}>{running && <span className="activity-dot" />}{STATUS_LABELS[jobOutcomeStatus(job)] || jobOutcomeStatus(job)}</div><time>{dateLabel(job.created_at)}</time></div><div className="prompt-text"><Markdown>{job.prompt}</Markdown><JobAttachments job={job} /><div className="prompt-actions"><CopyTextButton text={job.prompt} label="复制提问" /><button className="subtle-button" onClick={() => { setPrompt(job.prompt); inputRef.current?.focus(); }}>编辑再用</button></div></div>{running && <div className="run-progress"><span className="small-spinner" /><span>{lastLog || (mode === 'chat' ? '各模型正在独立回答，可随时停止' : mode === 'council' ? '正在执行独立回答、匿名评审与主席综合' : mode === 'group' ? '群聊模型正在依次阅读记录并发言' : '正在执行角色分工与协作')}</span></div>}{streamError && running && <div className="stream-warning">实时连接暂时中断，正在重连。后台任务继续运行。</div>}<WorkflowFailureNotice job={job} onPrepare={roleMode && !running ? prepareFailedTask : undefined} />{job.status === 'cancelled' && !['camel', 'crewai'].includes(job.mode) && <p className="result-note">任务已停止。已收到的内容保留在记录中。</p>}<JobOutput key={job.id} job={job} conversationView /><ResultProvenance job={job} /></article> : <div className="empty-workspace"><div className="workspace-illustration" aria-hidden="true"><div className="illustration-input"><span /><span /></div><div className="illustration-lines"><i /><i /></div><div className="illustration-responses"><div><b className="illustration-model">O</b><span /><span /><span /></div><div><b className="illustration-model gemini-mark">G</b><span /><span /><span /></div></div></div><h2>{mode === 'chat' ? '一个问题，多种思路' : mode === 'council' ? '让回答接受另一轮审视' : mode === 'camel' ? '把想法放进一场讨论' : mode === 'group' ? '让不同模型接着聊' : '把任务交给一个协作团队'}</h2><p>{config.description}</p><button className="example-prompt" onClick={() => { setPrompt(config.example); inputRef.current?.focus(); }}><span>试一试</span>{config.example}<Icon name="plus" size={17} /></button><div className="empty-flow">{mode === 'chat' ? <><span>统一提问</span><i /><span>同时回答</span><i /><span>并排比较</span></> : mode === 'council' ? <><span>独立回答</span><i /><span>匿名互评</span><i /><span>主席综合</span></> : mode === 'camel' ? <><span>研究员提出</span><i /><span>审稿人质询</span><i /><span>多轮完善</span></> : mode === 'group' ? <><span>共享话题</span><i /><span>依次接话</span><i /><span>多轮讨论</span></> : <><span>明确任务</span><i /><span>起草方案</span><i /><span>审查交付</span></>}</div></div>}
       </div>
       <div className="composer-wrap"><form className="composer" onSubmit={send} onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }} onDrop={(event) => attachmentRef.current?.handleDrop(event)}><AttachmentComposer ref={attachmentRef} attachmentIds={context.attachment_ids} onChange={(ids) => setContext((previous) => ({ ...previous, attachment_ids: ids }))} includeShared={context.include_project_assets} onIncludeShared={(enabled) => setContext((previous) => ({ ...previous, include_project_assets: enabled }))} onPendingChange={setAttachmentPending} disabled={running || starting} /><textarea onPaste={(event) => attachmentRef.current?.handlePaste(event)} ref={inputRef} aria-label={mode === 'chat' ? '输入问题' : '输入任务要求'} value={prompt} onChange={(e) => setPrompt(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(e); } }} rows={3} placeholder={job && rememberConversation ? '继续当前会话，例如：根据上面的结果，再完善一下…' : '描述你希望团队完成的任务…'} disabled={running || starting} /><div className="composer-footer"><span>{job && rememberConversation ? '接续当前会话 · Enter 发送，Shift + Enter 换行' : 'Enter 发送，Shift + Enter 换行'}{!selectionValid && <strong>{configurationErrors[0] || (mode === 'camel' ? '请选择恰好两个模型' : `请至少选择 ${minimum} 个模型`)}</strong>}</span>{running ? <button className="stop-button" type="button" disabled={canceling} onClick={cancel}><Icon name="stop" size={16} />{canceling ? '正在停止' : '停止运行'}</button> : <button className="primary-button" type="submit" disabled={!canSubmit}><Icon name="send" size={16} />{starting ? '正在启动' : config.action}</button>}</div></form><div className="composer-note"><span>会话和草稿自动保存在本机</span><button type="button" onClick={newTask} disabled={running || starting}>新建独立会话</button><button type="button" disabled={!prompt} onClick={savePrompt}>存为提示</button><button type="button" disabled={!prompt} onClick={() => setPrompt('')}>清空输入</button></div></div>
-    </main>}</>{artifactsOpen && previewJob && <div className="artifact-dock"><div className="artifact-resizer" role="separator" aria-label="调整成果面板宽度" aria-orientation="vertical" aria-valuemin={320} aria-valuemax={Math.max(320, Math.min(680, window.innerWidth - 744))} aria-valuenow={artifactWidth} tabIndex={0} onPointerDown={resizeArtifacts} onKeyDown={(event) => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); const next = Math.max(320, Math.min(Math.max(320, Math.min(680, window.innerWidth - 744)), artifactWidth + (event.key === 'ArrowLeft' ? 24 : -24))); setArtifactWidth(next); localStorage.setItem('modeldesk.artifactWidth', String(next)); } }} /><ArtifactPanel key={previewJob.id} job={previewJob} onClose={closeArtifacts} /></div>}</div></div>
+    </main>}</>{artifactsOpen && previewJob && <div className="artifact-dock"><div className="artifact-resizer" role="separator" aria-label="调整成果面板宽度" aria-orientation="vertical" aria-valuemin={320} aria-valuemax={Math.max(320, Math.min(680, window.innerWidth - 744))} aria-valuenow={artifactWidth} tabIndex={0} onPointerDown={resizeArtifacts} onKeyDown={(event) => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); const next = Math.max(320, Math.min(Math.max(320, Math.min(680, window.innerWidth - 744)), artifactWidth + (event.key === 'ArrowLeft' ? 24 : -24))); setArtifactWidth(next); writeUiPref('artifactWidth', next, localStorage); } }} /><ArtifactPanel key={previewJob.id} job={previewJob} onClose={closeArtifacts} /></div>}</div></div>
   </div></ModelCatalogProvider>;
 }

@@ -210,8 +210,12 @@ def backfill_room_tasks(platform, records):
                 continue
             details = workbench_card(record, *workbench_card_state(record))
         elif platform == "group":
+            if record.get("parent_job_id"):
+                continue
             details = group_card(record)
         else:
+            if record.get("parent_job_id"):
+                continue
             details = muse_card(record)
         cards.append(_board_card(platform, record["id"], **details))
     backfill_external_tasks(cards)

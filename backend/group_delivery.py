@@ -138,11 +138,41 @@ def execution_evidence(steps, output_limit=5000):
     return items
 
 
+def _delivery_delta(previous, current):
+    """Compute a shallow top-level delta dict that replays via { ...prev, ...delta }."""
+    if not isinstance(previous, dict):
+        snapshot = copy.deepcopy(current)
+        if isinstance(snapshot, dict):
+            snapshot.setdefault("status", current.get("status"))
+        return snapshot
+    delta = {}
+    for key, value in current.items():
+        if key not in previous or previous[key] != value:
+            delta[key] = copy.deepcopy(value)
+    for key in previous:
+        if key not in current:
+            delta[key] = None
+    delta["status"] = current.get("status")
+    return delta
+
+
 def progress(manager, job, result, delivery):
     result["delivery"] = delivery
     canonical = manager.jobs.get(job["id"], job)
     canonical["result"] = result
-    manager.emit(job, "delivery", delivery=copy.deepcopy(delivery))
+    cache = getattr(manager, "_last_delivery_emit", None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(manager, "_last_delivery_emit", cache)
+        except AttributeError:
+            cache = None
+    job_id = canonical.get("id") or job.get("id")
+    previous = cache.get(job_id) if isinstance(cache, dict) and job_id is not None else None
+    delta = _delivery_delta(previous, delivery)
+    if isinstance(cache, dict) and job_id is not None:
+        cache[job_id] = copy.deepcopy(delivery)
+    manager.emit(job, "delivery", delivery=delta)
 
 
 async def run_delivery(manager, job, result):

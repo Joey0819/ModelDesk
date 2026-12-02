@@ -207,6 +207,144 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(item["commands_omitted"] == 16 for item in packet))
         self.assertLess(len(json.dumps({"execution": packet, "discussion": quoted})), 80000)
 
+    async def test_canonical_outcome_and_wire_projection_strip_internal_keys(self):
+        from fastapi import FastAPI
+        with tempfile.TemporaryDirectory() as folder:
+            mgr = workbench.JobManager(Path(folder) / "jobs")
+            cases = [
+                ({"status": "running", "result": {"delivery": {"status": "blocked"}}}, "running"),
+                ({"status": "complete", "result": {"delivery": {"status": "blocked"}}}, "blocked"),
+                ({"status": "complete", "result": {"delivery": {"status": "partial"}}}, "partial"),
+                ({"status": "complete", "result": {"delivery": {"status": "complete", "validation": {"status": "needs_revision"}}}}, "partial"),
+                ({"status": "complete", "result": {"delivery": {"status": "complete", "validation": {"status": "unavailable"}}}}, "partial"),
+                ({"status": "complete", "result": {"delivery": {"status": "working"}}}, "running"),
+                ({"status": "complete", "result": {"partial_failure": True}}, "partial"),
+                ({"status": "complete", "result": {"partial": True}}, "partial"),
+                ({"status": "complete", "result": {"delivery": {"status": "complete", "validation": {"status": "passed"}}}}, "complete"),
+            ]
+            for payload, expected in cases:
+                with self.subTest(expected=expected, payload=payload):
+                    self.assertEqual(workbench.canonical_outcome_status(payload), expected)
+
+            job_id = str(uuid.uuid4())
+            job = current(
+                id=job_id,
+                status="complete",
+                result={"delivery": {"status": "partial", "validation": {"status": "needs_revision"}, "content": "draft"}, "partial_failure": True},
+                _skill_snapshots={"director": {"instructions": "SECRET_INTERNAL_SKILL" * 500}},
+                _task_context={"sha256": "abc"},
+                _mcp_agent_snapshots={"agent": {"tools": []}},
+                attachment_manifest={"items": [{"id": "a"}]},
+                history_attachment_manifest={"items": []},
+                context_references=[{"kind": "doc"}],
+                task_context={"requests": []},
+                task_brief={"goal": "brief"},
+                workflow={"agents": []},
+            )
+            mgr.jobs[job_id] = job
+            mgr.save(job)
+            self.assertEqual(job["schema_version"], 1)
+            self.assertEqual(job["outcome_status"], "partial")
+            self.assertEqual(job["status"], "complete")
+
+            app = FastAPI()
+            app.include_router(workbench.router)
+            with patch.object(workbench, "manager", mgr):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    listed = (await client.get("/api/workbench/jobs")).json()
+                    self.assertEqual(len(listed), 1)
+                    summary = listed[0]
+                    self.assertEqual(summary["schema_version"], 1)
+                    self.assertEqual(summary["outcome_status"], "partial")
+                    self.assertEqual(summary["delivery_status"], "partial")
+                    self.assertFalse(any(k.startswith("_") for k in summary))
+                    for heavy in ("events", "result", "attachment_manifest", "history_attachment_manifest",
+                                  "context_references", "task_context", "task_brief", "workflow"):
+                        self.assertNotIn(heavy, summary)
+
+                    fetched = (await client.get(f"/api/workbench/jobs/{job_id}")).json()
+                    self.assertFalse(any(k.startswith("_") for k in fetched))
+                    self.assertEqual(fetched["outcome_status"], "partial")
+                    self.assertEqual(fetched["delivery_status"], "partial")
+                    self.assertIn("result", fetched)
+            # In-memory snapshots remain intact for resume.
+            self.assertIn("_skill_snapshots", mgr.jobs[job_id])
+            self.assertIn("director", mgr.jobs[job_id]["_skill_snapshots"])
+
+    def test_delivery_progress_emits_deltas_and_throttles_checkpoints(self):
+        from backend import execution_store
+        with tempfile.TemporaryDirectory() as folder:
+            mgr = workbench.JobManager(Path(folder) / "jobs")
+            job = current(status="running", created_at="2026-12-02T00:00:00+00:00", updated_at="2026-12-02T00:00:00+00:00")
+            mgr.jobs[job["id"]] = job
+            mgr.wakeups[job["id"]] = asyncio.Event()
+
+            writes = []
+            real_save = execution_store.save_checkpoint
+
+            def spy(directory, identifier, value):
+                writes.append((identifier, len(json.dumps(value, ensure_ascii=False).encode("utf-8")), copy.deepcopy(value)))
+                return real_save(directory, identifier, value)
+
+            with patch.object(execution_store, "save_checkpoint", side_effect=spy):
+                mgr.save(job, sync_board=False)
+                mgr.emit(job, "started", sync_board=False, mode="group")
+                # Rapid delta + log ticks are throttled while in-memory events still record them.
+                for i in range(10):
+                    mgr.emit(job, "delta", sync_board=False, model="a", text=f"tok-{i}")
+                    mgr.emit(job, "log", sync_board=False, text=f"log-{i}")
+                writes_after_tokens = len(writes)
+                self.assertEqual(writes_after_tokens, 2)
+
+                result = {"messages": [], "partial_failure": False}
+                delivery = {
+                    "status": "planning",
+                    "title": "标题",
+                    "content": "初始长正文" * 500,
+                    "steps": [{"id": "s1", "status": "pending"}],
+                    "execution_model": "a",
+                    "workflow": {"revision": 1},
+                }
+                group_delivery.progress(mgr, job, result, delivery)
+                # Mutate only workflow + steps across 5 intermediate ticks; content is unchanged.
+                for rev in range(2, 7):
+                    delivery["status"] = "working"
+                    delivery["workflow"] = {"revision": rev}
+                    delivery["steps"] = [{"id": "s1", "status": "running", "tick": rev}]
+                    group_delivery.progress(mgr, job, result, delivery)
+                # Remove execution_model and complete terminally; must flush immediately.
+                delivery.pop("execution_model")
+                delivery["status"] = "complete"
+                delivery["workflow"] = {"revision": 7}
+                group_delivery.progress(mgr, job, result, delivery)
+
+                # Intermediate delivery ticks were throttled; terminal delivery flushed immediately.
+                self.assertEqual(len(writes), 3)
+
+                # Immediate flush on stage / autonomy / continuing / complete.
+                mgr.emit(job, "stage", sync_board=False, stage="context", data={})
+                mgr.emit(job, "autonomy", sync_board=False, autonomy={"state": "complete"})
+                mgr.emit(job, "continuing", sync_board=False, resume_count=1)
+                job["status"] = "complete"
+                job["result"] = result
+                mgr.emit(job, "complete", sync_board=False, result=result)
+                self.assertEqual(len(writes), 7)
+
+            persisted = json.loads((mgr.directory / f"{job['id']}.json").read_text(encoding="utf-8"))
+            self.assertNotIn("_last_delivery_emit", persisted)
+            del_events = [e["delivery"] for e in persisted["events"] if e["type"] == "delivery"]
+            self.assertEqual(len(del_events), 7)
+            self.assertTrue(all("status" in d for d in del_events))
+            # Unchanged heavy field 'content' appears only in the initial baseline delta.
+            self.assertIn("content", del_events[0])
+            self.assertTrue(all("content" not in d for d in del_events[1:]))
+            # Shallow spread replay reproduces final delivery state (with removed key cleared to None).
+            replayed = {}
+            for d in del_events:
+                replayed = {**replayed, **d}
+            self.assertIsNone(replayed.pop("execution_model", None))
+            self.assertEqual(replayed, delivery)
+
 
 if __name__ == "__main__":
     unittest.main()

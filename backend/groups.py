@@ -1,6 +1,6 @@
 """Project group rooms backed by the existing durable, real-provider job runner."""
 import asyncio
-from .member_capabilities import member_kind
+from .member_capabilities import assert_team_capabilities, member_kind, required_outputs_from_text
 
 import copy
 import hashlib
@@ -24,6 +24,32 @@ router = APIRouter(prefix="/api/groups", tags=["project-groups"])
 # This capability never enters a request or a persisted job. Only this module
 # can authorize a new turn in a reserved room conversation.
 _ROOM_WRITE = object()
+_delete_guards = {}
+_feishu_summary_provider = None
+_team_store_provider = None
+
+
+def register_delete_guard(name, guard):
+    """Register a room hard-delete guard callable(room) -> str | None."""
+    _delete_guards[name] = guard
+
+
+def register_feishu_summary_provider(provider):
+    """Register a callable(room_id, project_id) returning a safe Feishu room summary."""
+    global _feishu_summary_provider
+    _feishu_summary_provider = provider
+
+
+def register_team_store_provider(provider):
+    """Register a zero-arg callable returning the active TeamStore."""
+    global _team_store_provider
+    _team_store_provider = provider
+
+
+def _team_store():
+    if _team_store_provider is None:
+        raise HTTPException(503, "团队存储尚未初始化")
+    return _team_store_provider()
 
 
 class RoomRequest(BaseModel):
@@ -189,7 +215,6 @@ class RoomStore:
             from .group_tasks import manager as tasks
             from .muse_bridge import manager as muse
             from .todo_board import has_room_cards
-            from .routines import store as routines
             jobs = [job for job in workbench.manager.jobs.values()
                     if job.get("group_room_id") == room["id"] and job.get("conversation_id") == room["id"]]
             agent_tasks = [task for task in tasks.records.values()
@@ -198,8 +223,10 @@ class RoomStore:
                           if task.get("room_id") == room["id"] and task.get("project_id") == room["project_id"]]
             if jobs or agent_tasks or muse_tasks or has_room_cards(room["project_id"], room["id"]):
                 raise HTTPException(409, "该群已有历史任务，不能删除")
-            if routines.has_room(room["project_id"], room["id"]):
-                raise HTTPException(409, "该群拥有例行任务，不能删除")
+            for guard in list(_delete_guards.values()):
+                reason = guard(room)
+                if reason:
+                    raise HTTPException(409, reason)
             path = self.atomic.directory / (checked_id(identifier) + ".json")
             if path.is_symlink():
                 raise HTTPException(409, "项目群保存路径无效")
@@ -343,8 +370,7 @@ def room_catalog():
 
 @router.post("", status_code=201)
 async def create_room(request: RoomRequest):
-    from .harness.manager import manager as harness
-    return await asyncio.to_thread(store.create, request, harness.teams)
+    return await asyncio.to_thread(store.create, request, _team_store())
 
 
 def room_delete_guard(request: Request):
@@ -369,7 +395,6 @@ async def get_room(identifier: str, project_id: str | None = None):
 
 @router.get("/{identifier}/feishu")
 def read_room_feishu(identifier: str, request: Request, response: Response, project_id: str | None = None):
-    from .feishu import room_summary
     from .projects import store as projects
     from .remote_access import is_local_api_request
 
@@ -380,13 +405,15 @@ def read_room_feishu(identifier: str, request: Request, response: Response, proj
     if room["project_id"]:
         projects.get(room["project_id"])
     response.headers["Cache-Control"] = "no-store"
-    return room_summary(room["id"], room["project_id"])
+    if _feishu_summary_provider is None:
+        return {"room_id": room["id"], "project_id": room["project_id"], "mode": "none",
+                "status": "not_configured", "destination": None, "switch_command": None, "bot_url": None}
+    return _feishu_summary_provider(room["id"], room["project_id"])
 
 
 @router.put("/{identifier}/team")
 async def update_room_team(identifier: str, request: RoomTeamRequest, project_id: str | None = None):
     """Apply a saved team to future work only; completed work keeps its identity."""
-    from .harness.manager import manager as harness
     from .group_tasks import manager as tasks, ACTIVE
     from .muse_bridge import manager as muse, ACTIVE as MUSE_ACTIVE
     # No awaits between checking active records and saving: task/job creation
@@ -401,7 +428,7 @@ async def update_room_team(identifier: str, request: RoomTeamRequest, project_id
         ) or any(task.get("room_id") == room["id"] and task.get("project_id") == room["project_id"] and task.get("status") in MUSE_ACTIVE
                  for task in muse.records.values()):
             raise HTTPException(409, "本群仍有讨论或 Agent 任务运行，请等其完成或停止后再应用成员变更")
-        snapshot = harness.teams.get(str(request.team_id), room["project_id"])
+        snapshot = _team_store().get(str(request.team_id), room["project_id"])
         updated_at = max(room["updated_at"], workbench.now(), key=datetime.fromisoformat)
         room.update(team_id=snapshot["id"], team_snapshot=copy.deepcopy(snapshot), team_revision=team_revision(snapshot), updated_at=updated_at)
         store.save(room)
@@ -511,6 +538,22 @@ async def create_room_message(room, request, *, native_allowed, job_id, external
         raise HTTPException(422, "MCP Agent 需要选择自动完成，由实际工具执行")
     if request.delivery_mode == 'discussion' and any(member_kind(member) == 'image' for member in members if member['id'] in (request.recipient_member_ids or [])):
         raise HTTPException(422, '绘图角色需要选择“自动完成”，不能通过文字讨论接口生图')
+    inferred_outputs = (
+        required_outputs_from_text(request.prompt, output_format=request.output_format)
+        if request.delivery_mode == "auto"
+        else required_outputs_from_text(output_format=request.output_format)
+    )
+    try:
+        assert_team_capabilities(
+            room["team_snapshot"],
+            selected_member_ids=selected,
+            output_format=request.output_format,
+            tools=request.tools,
+            mcp_server_ids=request.mcp_server_ids,
+            required_outputs=inferred_outputs,
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
     requested_models = [member["model"] for member in members if member["id"] in selected and member_kind(member) == "model"]
     needs_coordinator = request.delivery_mode == "auto" and any(
         member_kind(member) in {"mcp", "image"} for member in members if member["id"] in selected

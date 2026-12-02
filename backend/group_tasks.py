@@ -434,6 +434,8 @@ class TaskManager:
 
     def _sync_to_todo(self, item):
         """Mirror task state to the todo kanban board."""
+        if item.get("parent_job_id"):
+            return
         import logging as _logging
         _logger = _logging.getLogger(__name__)
         try:

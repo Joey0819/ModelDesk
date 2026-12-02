@@ -10,7 +10,14 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 from backend import coordination, groups, role_images, skill_library, muse_bridge
 from backend.harness.models import TeamRequest
-from backend.member_capabilities import member_kind
+from backend.member_capabilities import (
+    assert_routine_capabilities,
+    assert_team_capabilities,
+    member_capabilities,
+    member_kind,
+    validate_routine_capabilities,
+    validate_team_capabilities,
+)
 from backend.group_delivery_runtime import _finished
 
 
@@ -147,3 +154,75 @@ class CreativeSourceTests(unittest.TestCase):
             self.assertTrue(item['creative_source_manifest_sha256'])
             (workspace/'reference.txt').write_text('changed')
             with self.assertRaises(ValueError):manager.freeze(item,workspace)
+
+
+class StructuralCapabilityContractTests(unittest.TestCase):
+    def test_text_only_antigravity_member_rejected_for_images_videos_tools_and_media_handoff(self):
+        antigravity_member = {
+            "id": "layout",
+            "name": "排版者",
+            "kind": "model",
+            "model": "agent:antigravity:gemini-4-argon-high",
+            "after_member_ids": ["artist"],
+        }
+        artist = {"id": "artist", "name": "绘画者", "kind": "image", "model": "gpt-image-2.6"}
+        caps = member_capabilities(antigravity_member)
+        self.assertTrue(caps["text_only"])
+        self.assertFalse(caps["supports_images"])
+        self.assertFalse(caps["supports_tools"])
+
+        snapshot = {
+            "members": [artist, antigravity_member],
+            "coordinator_model": "agent:antigravity:gemini-4-neon-high",
+        }
+        issues = validate_team_capabilities(snapshot, output_format="illustrated", tools=["web_search"])
+        codes = {item["code"] for item in issues}
+        self.assertIn("text_only_downstream_of_media", codes)
+        self.assertIn("text_only_unsupported_tools", codes)
+        self.assertIn("text_only_coordinator_for_media", codes)
+        self.assertIn("text_only_incompatible_with_image", codes)
+        with self.assertRaises(ValueError):
+            assert_team_capabilities(snapshot, output_format="illustrated")
+
+    def test_role_contract_expected_output_and_routine_media_requirements_enforced_structurally(self):
+        text_team = {
+            "members": [
+                {"id": "writer", "name": "作者", "kind": "model", "model": "gpt-4o", "expected_output": "生成配图"},
+                {"id": "reviewer", "name": "审稿人", "kind": "model", "model": "gpt-4o"},
+            ],
+            "coordinator_model": "gpt-4o",
+        }
+        role_issues = validate_team_capabilities(text_team)
+        self.assertEqual([item["code"] for item in role_issues], ["incompatible_role_output"])
+
+        room = {
+            "team_snapshot": {
+                "members": [
+                    {"id": "writer", "name": "创作者", "kind": "model", "model": "agent:antigravity:gemini-4-hydrogen-high"},
+                    {"id": "artist", "name": "绘画者", "kind": "image", "model": "gpt-image-2.6"},
+                ],
+                "coordinator_model": "agent:antigravity:gemini-4-neon-high",
+            }
+        }
+        routine_issues = validate_routine_capabilities(room, {"goal": "我想得到一个图文并茂的AI热点文章的公众号文章"})
+        self.assertTrue({item["code"] for item in routine_issues} >= {
+            "text_only_coordinator_for_media",
+            "text_only_incompatible_with_image",
+        })
+        with self.assertRaises(ValueError):
+            assert_routine_capabilities(room, {"goal": "制作短视频总结本周进展"})
+
+        # Compatible multimodal + image team passes cleanly.
+        compatible_room = {
+            "team_snapshot": {
+                "members": [
+                    {"id": "writer", "name": "创作者", "kind": "model", "model": "gpt-4o"},
+                    {"id": "artist", "name": "绘画者", "kind": "image", "model": "gpt-image-2.6"},
+                ],
+                "coordinator_model": "gpt-4o",
+            }
+        }
+        self.assertEqual(
+            validate_routine_capabilities(compatible_room, {"goal": "我想得到一个图文并茂的AI热点文章的公众号文章"}),
+            [],
+        )

@@ -9,6 +9,8 @@ import { harnessApi } from '../harness-api';
 import { temporaryMembers, teamRequest } from '../mission-teams';
 import { roleModelName } from '../model-catalog-state';
 import { TASK_LABELS, taskActive, taskDraftKey, taskEngineLabel, readTaskDraft, withFetchedPatch } from '../group-task-state';
+import { readUiMapEntry, readUiPrefs, writeUiMapEntry, writeUiPref } from '../workbench-sessions';
+import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import {
   MUSE_STATUS,
   canUseMuseReply,
@@ -331,8 +333,9 @@ function GroupHeader({ rooms, roomId, roomTitle, selectRoom, onOpenNavigation, w
 function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpenTodo, status, models, context, onContextChange, onOpenArtifacts, onClearArtifacts, onCloseArtifacts, artifactsVisible, onResultShortcutChange, onOpenProjects, onOpenAgentSettings, renderIntegration, focusHistory, onToggleFocusHistory }) {
   const machine = machineInfo(status);
   const { assets, transfers, activeProject } = useProjects();
-  const [workMode, setWorkMode] = useState(() => { const value = localStorage.getItem(`modeldesk.group.mode.${projectId || 'none'}.${roomId}`); return !initialJob && ['code', 'review'].includes(value) ? value : 'discussion'; });
-  useEffect(() => { localStorage.setItem(`modeldesk.group.mode.${projectId || 'none'}.${roomId}`, workMode); }, [workMode, projectId, roomId]);
+  const roomUiKey = `${projectId || 'none'}:${roomId}`;
+  const [workMode, setWorkMode] = useState(() => { const value = readUiMapEntry('groupModes', roomUiKey, localStorage); return !initialJob && ['code', 'review'].includes(value) ? value : 'discussion'; });
+  useEffect(() => { writeUiMapEntry('groupModes', roomUiKey, workMode, localStorage); }, [workMode, roomUiKey]);
   const [saved] = useState(() => readGroupDraft(localStorage, projectId, roomId));
   const [prompt, setPrompt] = useState(saved.prompt);
   const [recipientIds, setRecipientIds] = useState(saved.recipientIds);
@@ -347,15 +350,14 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
   const [attachmentPending, setAttachmentPending] = useState(false);
   const settingsDialog = useRef(null);
   const museDialog = useRef(null);
+  const [museDialogOpen, setMuseDialogOpen] = useState(false);
   const rosterDialog = useRef(null);
   const [showLatest, setShowLatest] = useState(false);
-  const artifactKey = `modeldesk.group.artifact.${projectId || 'none'}.${roomId}`;
-  const [selectedArtifactId, setSelectedArtifactId] = useState(() => initialJob?.id || localStorage.getItem(artifactKey));
+  const [selectedArtifactId, setSelectedArtifactId] = useState(() => initialJob?.id || readUiMapEntry('groupArtifacts', roomUiKey, localStorage) || null);
   const [restoredResult, setRestoredResult] = useState(null);
   useEffect(() => {
-    if (selectedArtifactId) localStorage.setItem(artifactKey, selectedArtifactId);
-    else localStorage.removeItem(artifactKey);
-  }, [selectedArtifactId, artifactKey]);
+    writeUiMapEntry('groupArtifacts', roomUiKey, selectedArtifactId || null, localStorage);
+  }, [selectedArtifactId, roomUiKey]);
   const [memberSettings, setMemberSettings] = useState(null);
   const [museTasks, setMuseTasks] = useState([]);
   const [agentTasks, setAgentTasks] = useState([]);
@@ -422,18 +424,23 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
     setFeishuOpen(true);
   };
 
+  const runtimeAlive = useRef(true);
+  useEffect(() => { runtimeAlive.current = true; return () => { runtimeAlive.current = false; }; }, []);
   const refreshMuseAndAgents = useCallback(async () => {
     try {
       const tasks = await museApi.list(projectId, roomId);
+      if (!runtimeAlive.current) return;
       setMuseTasks((previous) => mergeMuseTasks(previous, tasks, projectId, roomId));
       setMuseHistoryError('');
     } catch (failure) {
-      setMuseHistoryError(failure.message);
+      if (runtimeAlive.current) setMuseHistoryError(failure.message);
     }
     if (projectId && roomId) {
       try {
         const list = await groupTaskApi.list(projectId, roomId);
-        setAgentTasks(Array.isArray(list) ? list.filter((item) => item.project_id === projectId && item.room_id === roomId) : []);
+        if (runtimeAlive.current) {
+          setAgentTasks(Array.isArray(list) ? list.filter((item) => item.project_id === projectId && item.room_id === roomId) : []);
+        }
       } catch { /* Keep existing agent tasks on transient error. */ }
     }
   }, [projectId, roomId]);
@@ -441,13 +448,12 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
   const runtimeDispatch = useGroupDispatch({ projectId, roomId, channel: 'composer', agentTasks, museTasks, onRefresh: refreshMuseAndAgents });
   const { pending: runtimePending, accepted: runtimeAccepted, busy: runtimeDispatching, error: runtimeError, warning: runtimeWarning, acknowledge: acknowledgeRuntime } = runtimeDispatch;
 
-  useEffect(() => {
-    let disposed = false;
-    const run = async () => { if (!disposed) await refreshMuseAndAgents(); };
-    run();
-    const timer = setInterval(run, museMonitoring ? 2500 : 10000);
-    return () => { disposed = true; clearInterval(timer); };
-  }, [refreshMuseAndAgents, museMonitoring]);
+  const hasActiveRuntime = museMonitoring || Boolean(runtimePending) || agentTasks.some(taskActive);
+  useAdaptivePoll(refreshMuseAndAgents, {
+    active: hasActiveRuntime,
+    activeMs: museMonitoring ? 2500 : 4000,
+    idleMs: 60000,
+  });
 
   const integrationRef = useRef(null);
   const roomState = useGroupRoom(projectId, roomId, initialJob);
@@ -878,15 +884,20 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
   };
   const openMuse = () => {
     setWorkMode('discussion');
-    requestAnimationFrame(() => {
-      museDialog.current?.showModal();
+    setMuseDialogOpen(true);
+  };
+  useEffect(() => {
+    if (!museDialogOpen) return undefined;
+    const frame = requestAnimationFrame(() => {
+      if (museDialog.current && !museDialog.current.open) museDialog.current.showModal();
       const panel = integrationRef.current;
       const details = panel?.querySelector('details');
       if (details) details.open = true;
       panel?.scrollIntoView({ block: 'nearest' });
       details?.querySelector('summary')?.focus();
     });
-  };
+    return () => cancelAnimationFrame(frame);
+  }, [museDialogOpen]);
   const applyMembers = async (updated) => {
     setRecipientIds((previous) => previous.filter((id) => updated.team_snapshot.members.some((member) => member.id === id && member.mcp_can_plan !== true)));
     await roomState.refresh();
@@ -955,9 +966,9 @@ function GroupRoom({ roomId, projectId, initialJob, focusMessage, header, onOpen
     </dialog>}
     {memberSettings && <GroupTeamSettings room={memberSettings.room} models={models} catalog={status?.models || []} addRequested={memberSettings.add} onOpenAgentSettings={onOpenAgentSettings} onApplied={applyMembers} onClose={() => setMemberSettings(null)} />}
     {workMode !== 'discussion' && room ? <GroupAgentTasks projectId={projectId} project={activeProject} room={room} kind={workMode} onKindChange={setWorkMode} onOpenProjects={onOpenProjects} onOpenArtifacts={openTurnArtifact} status={status} /> : <>
-      {renderIntegration && <dialog ref={museDialog} className="group-options-dialog group-muse-dialog" aria-label="Muse 任务与连接">
+      {renderIntegration && <dialog ref={museDialog} onClose={() => setMuseDialogOpen(false)} className="group-options-dialog group-muse-dialog" aria-label="Muse 任务与连接">
         <header><div><strong>Muse 任务与连接</strong><p>查看原生任务、实际回复和媒体。</p></div><button type="button" className="subtle-button" onClick={() => museDialog.current?.close()}>关闭</button></header>
-        <div ref={integrationRef} className="group-options-body">{renderIntegration({ projectId, roomId, onUseReply: useMuseReply })}</div>
+        <div ref={integrationRef} className="group-options-body">{museDialogOpen && renderIntegration({ projectId, roomId, onUseReply: useMuseReply })}</div>
       </dialog>}
       <div className="group-room-timeline" ref={timelineRef} onScroll={(event) => { const element = event.currentTarget; nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 100; setShowLatest(!nearBottom.current); }}>
         {error && <div className="error-banner" role="alert">{error}<button className="subtle-button" type="button" onClick={roomState.refresh}>重新连接</button></div>}
@@ -1293,13 +1304,13 @@ export default function GroupWorkspace({ initialRoomId, initialTeam, initialJob,
   const [team, setTeam] = useState(initialProjectTeam);
   const [teamPending, setTeamPending] = useState(false);
   const [title, setTitle] = useState(initialProjectTeam ? `${initialProjectTeam.name}项目群` : '项目协作群');
-  const [focusHistory, setFocusHistory] = useState(() => localStorage.getItem('modeldesk.group.focusHistory') === 'on');
+  const [focusHistory, setFocusHistory] = useState(() => readUiPrefs(localStorage).groupFocusHistory === true);
   const alive = useRef(true);
   const chooseTeam = useCallback((next) => setTeam(next), []);
   const toggleFocusHistory = useCallback(() => {
     setFocusHistory((current) => {
       const next = !current;
-      localStorage.setItem('modeldesk.group.focusHistory', next ? 'on' : 'off');
+      writeUiPref('groupFocusHistory', next, localStorage);
       return next;
     });
   }, []);
@@ -1308,7 +1319,20 @@ export default function GroupWorkspace({ initialRoomId, initialTeam, initialJob,
     catch (failure) { if (alive.current) setError(failure.message); }
     finally { if (alive.current) setLoading(false); }
   }, [activeProjectId]);
-  useEffect(() => { alive.current = true; refresh(); const timer = setInterval(refresh, 15000); return () => { alive.current = false; clearInterval(timer); }; }, [refresh]);
+  useEffect(() => {
+    alive.current = true;
+    const onGroupsChanged = () => { refresh(); };
+    window.addEventListener('modeldesk-groups-changed', onGroupsChanged);
+    return () => { alive.current = false; window.removeEventListener('modeldesk-groups-changed', onGroupsChanged); };
+  }, [refresh]);
+  useAdaptivePoll(refresh, { active: false, idleMs: 60000, enabled: !roomId });
+  useEffect(() => {
+    if (!roomId) return undefined;
+    refresh();
+    const onVisible = () => { if (document.visibilityState === 'visible') refresh(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [roomId, refresh]);
   useEffect(() => {
     localStorage.setItem(groupScopeKey(activeProjectId), JSON.stringify({ roomId }));
     window.dispatchEvent(new Event('modeldesk-group-selection-changed'));

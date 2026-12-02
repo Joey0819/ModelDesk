@@ -351,5 +351,92 @@ class TestArchiveTask(unittest.TestCase):
         archive_task("group", "nonexistent")
 
 
+class TestChildSubstepSyncSuppression(unittest.TestCase):
+    """Child sub-steps with parent_job_id must not create duplicate todo cards."""
+
+    def setUp(self):
+        _reset_board()
+
+    def tearDown(self):
+        _reset_board()
+
+    def test_group_tasks_skips_parent_owned_child_but_syncs_manual_handoff(self):
+        import uuid as _uuid
+        from backend.group_tasks import TaskManager
+        from backend.harness.store import RunStore
+
+        store_dir = Path(_test_tmp) / f"group_child_{_uuid.uuid4().hex[:8]}"
+        store_dir.mkdir(parents=True, exist_ok=True)
+        tm = TaskManager.__new__(TaskManager)
+        tm.directory = store_dir
+        tm.store = RunStore(store_dir)
+        tm.records = {}
+        tm._todo_sync_enabled = True
+        tm._todo_synced = {}
+
+        project_id, room_id, parent_id = str(_uuid.uuid4()), str(_uuid.uuid4()), str(_uuid.uuid4())
+        child = {
+            "id": str(_uuid.uuid4()), "status": "complete", "title": "Child step",
+            "project_id": project_id, "room_id": room_id, "parent_job_id": parent_id, "events": [],
+        }
+        manual = {
+            "id": str(_uuid.uuid4()), "status": "complete", "title": "Manual handoff",
+            "project_id": project_id, "room_id": room_id, "source_run_id": parent_id, "events": [],
+        }
+        tm.save(child)
+        tm.save(manual)
+        tasks = tb._load_board()["tasks"]
+        self.assertEqual([t["external_source"]["task_id"] for t in tasks], [manual["id"]])
+
+    def test_muse_skips_parent_owned_child_but_syncs_standalone(self):
+        import uuid as _uuid
+        from backend.muse_bridge import MuseManager
+
+        store_dir = Path(_test_tmp) / f"muse_child_{_uuid.uuid4().hex[:8]}"
+        mm = MuseManager(store_dir)
+        mm._todo_sync_enabled = True
+        project_id, room_id, parent_id = str(_uuid.uuid4()), str(_uuid.uuid4()), str(_uuid.uuid4())
+        child = {
+            "id": str(_uuid.uuid4()), "status": "complete", "prompt": "Child muse",
+            "project_id": project_id, "room_id": room_id, "parent_job_id": parent_id, "events": [],
+        }
+        standalone = {
+            "id": str(_uuid.uuid4()), "status": "complete", "prompt": "Standalone muse",
+            "project_id": project_id, "room_id": room_id, "events": [],
+        }
+        mm.save(child)
+        mm.save(standalone)
+        tasks = tb._load_board()["tasks"]
+        self.assertEqual([t["external_source"]["task_id"] for t in tasks], [standalone["id"]])
+
+    def test_backfill_room_tasks_skips_child_records_and_keeps_standalone(self):
+        import uuid as _uuid
+        from backend import groups, projects
+        from backend.todo_sync import backfill_room_tasks
+
+        project_id, room_id, parent_id = str(_uuid.uuid4()), str(_uuid.uuid4()), str(_uuid.uuid4())
+        child_g, manual_g = str(_uuid.uuid4()), str(_uuid.uuid4())
+        child_m, stand_m = str(_uuid.uuid4()), str(_uuid.uuid4())
+        fake_rooms = [{"id": room_id, "project_id": project_id}]
+        with (
+            patch.object(projects.store, "read_registry", return_value={project_id: {"id": project_id}}),
+            patch.object(groups.store, "catalog", return_value=fake_rooms),
+        ):
+            backfill_room_tasks("group", {
+                child_g: {"id": child_g, "status": "complete", "title": "Child G", "project_id": project_id,
+                          "room_id": room_id, "parent_job_id": parent_id, "created_at": "2026-01-01T00:00:00+00:00"},
+                manual_g: {"id": manual_g, "status": "complete", "title": "Manual G", "project_id": project_id,
+                           "room_id": room_id, "source_run_id": parent_id, "created_at": "2026-01-01T00:00:01+00:00"},
+            })
+            backfill_room_tasks("muse", {
+                child_m: {"id": child_m, "status": "complete", "prompt": "Child M", "project_id": project_id,
+                          "room_id": room_id, "parent_job_id": parent_id, "created_at": "2026-01-01T00:00:00+00:00"},
+                stand_m: {"id": stand_m, "status": "complete", "prompt": "Standalone M", "project_id": project_id,
+                          "room_id": room_id, "created_at": "2026-01-01T00:00:01+00:00"},
+            })
+        ids = {(t["external_source"]["platform"], t["external_source"]["task_id"]) for t in tb._load_board()["tasks"]}
+        self.assertEqual(ids, {("group", manual_g), ("muse", stand_m)})
+
+
 if __name__ == "__main__":
     unittest.main()

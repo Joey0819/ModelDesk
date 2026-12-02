@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyEvent, hydrateJob } from '../src/workbench-state.js';
+import { applyEvent, hydrateJob, jobOutcomeStatus } from '../src/workbench-state.js';
 
 const delta = (seq, text, model = 'gpt-6.1-sol') => ({ job_id: 'job', seq, type: 'delta', model, text });
 
@@ -100,4 +100,58 @@ test('context truncation and actual memory creation provenance survive authorita
   assert.deepEqual(restored.context_references, references);
   assert.equal(restored.context_truncated, true);
   assert.equal(restored.remembered_memory.id, 'memory');
+});
+
+test('jobOutcomeStatus projects blocked, partial, and active delivery outcomes honestly instead of complete', () => {
+  assert.equal(jobOutcomeStatus({ status: 'complete', outcome_status: 'blocked' }), 'blocked');
+  assert.equal(jobOutcomeStatus({ status: 'complete', outcome_status: 'partial' }), 'partial');
+  assert.equal(jobOutcomeStatus({ status: 'complete', delivery_status: 'blocked' }), 'blocked');
+  assert.equal(jobOutcomeStatus({ status: 'complete', result: { delivery: { status: 'blocked' } } }), 'blocked');
+  assert.equal(jobOutcomeStatus({ status: 'complete', delivery_status: 'partial' }), 'partial');
+  assert.equal(jobOutcomeStatus({ status: 'complete', result: { delivery: { status: 'partial' } } }), 'partial');
+  assert.equal(jobOutcomeStatus({ status: 'complete', result: { delivery: { status: 'complete', validation: { status: 'needs_revision' } } } }), 'partial');
+  assert.equal(jobOutcomeStatus({ status: 'complete', result: { delivery: { status: 'complete', validation: { status: 'unavailable' } } } }), 'partial');
+  assert.equal(jobOutcomeStatus({ status: 'complete', result: { delivery: { status: 'working' } } }), 'running');
+  assert.equal(jobOutcomeStatus({ status: 'complete', delivery_status: 'assembling' }), 'running');
+  assert.equal(jobOutcomeStatus({ status: 'complete', result: { partial_failure: true } }), 'partial');
+  assert.equal(jobOutcomeStatus({ status: 'complete', result: { partial: true } }), 'partial');
+  assert.equal(jobOutcomeStatus({ status: 'complete', result: { delivery: { status: 'complete' } } }), 'complete');
+  assert.equal(jobOutcomeStatus({ status: 'running', outcome_status: 'queued' }), 'running');
+  assert.equal(jobOutcomeStatus({ status: 'error', outcome_status: 'running' }), 'error');
+  assert.equal(jobOutcomeStatus(null), 'queued');
+});
+
+test('applyEvent clears stale outcome_status and delivery_status across live streaming transitions', () => {
+  const initial = { id: 'job', status: 'queued', outcome_status: 'queued', delivery_status: 'planning', events: [] };
+  assert.equal(jobOutcomeStatus(initial), 'queued');
+
+  const started = applyEvent(initial, { job_id: 'job', seq: 1, type: 'started' });
+  assert.equal(started.outcome_status, undefined);
+  assert.equal(started.delivery_status, undefined);
+  assert.equal(jobOutcomeStatus(started), 'running');
+
+  const working = applyEvent(started, { job_id: 'job', seq: 2, type: 'delivery', delivery: { status: 'working' } });
+  assert.equal(jobOutcomeStatus(working), 'running');
+
+  const completedPartial = applyEvent(working, {
+    job_id: 'job',
+    seq: 3,
+    type: 'complete',
+    result: { delivery: { status: 'partial', validation: { status: 'needs_revision' } } },
+  });
+  assert.equal(jobOutcomeStatus(completedPartial), 'partial');
+
+  const completedBlocked = applyEvent(working, {
+    job_id: 'job',
+    seq: 4,
+    type: 'complete',
+    result: { delivery: { status: 'blocked' } },
+  });
+  assert.equal(jobOutcomeStatus(completedBlocked), 'blocked');
+
+  const errored = applyEvent(started, { job_id: 'job', seq: 5, type: 'error', message: 'boom' });
+  assert.equal(jobOutcomeStatus(errored), 'error');
+
+  const cancelled = applyEvent(started, { job_id: 'job', seq: 6, type: 'cancelled' });
+  assert.equal(jobOutcomeStatus(cancelled), 'cancelled');
 });

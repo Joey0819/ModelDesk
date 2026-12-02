@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { groupTaskApi } from '../group-task-api';
 import { groupDispatchIntentMatches, groupMemberKind, groupMemberKindLabel } from '../group-state';
 import useGroupDispatch from '../hooks/useGroupDispatch';
+import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import { APPROVAL_LABELS, TASK_LABELS, approvalDecision, eligibleReviews, memberEngineSupports, readTaskDraft, taskEngineLabel, taskActive, taskDraftKey, taskRequest } from '../group-task-state';
 import { Icon, Markdown, AgentOutput } from './WorkbenchResults';
 import { machineShort } from '../machine';
@@ -102,9 +103,11 @@ function ProjectAgentTasks({ projectId, project, room, kind, onKindChange, onOpe
     } catch (failure) { if (alive.current) setError(failure.message); }
     finally { polling.current = false; if (alive.current) setLoading(false); }
   }, [projectId, roomId]);
-  useEffect(() => { alive.current = true; refresh(); refreshEngines(); const timer = setInterval(refresh, 5000); return () => { alive.current = false; clearInterval(timer); }; }, [refresh, refreshEngines]);
+  useEffect(() => { alive.current = true; refreshEngines(); return () => { alive.current = false; }; }, [refreshEngines]);
   const dispatch = useGroupDispatch({ projectId, roomId, channel: 'form', agentTasks: tasks, onRefresh: refresh });
   const { pending, accepted, warning, acknowledge } = dispatch;
+  const hasActiveTasks = Boolean(pending) || tasks.some(taskActive) || approvals.some((card) => card.status === 'pending');
+  useAdaptivePoll(refresh, { active: hasActiveTasks, activeMs: 4000, idleMs: 55000 });
   useEffect(() => {
     localStorage.setItem(taskDraftKey(projectId, roomId), JSON.stringify(draft));
     if (appliedDispatch) acknowledge(appliedDispatch);

@@ -449,6 +449,43 @@ class RoutineStoreTests(unittest.TestCase):
         self.assertEqual(len(migrated.revisions(self.project, self.room, rid)), 1)
         self.assertEqual(migrated.telemetry(self.project, self.room, rid)["completed"], 1)
 
+    def test_sqlite_stores_enable_wal_and_foreign_keys(self):
+        import sqlite3
+        from backend.feishu_store import FeishuStore
+        from backend.remote_access import RemoteStore
+
+        # RoutineStore enables WAL and enforces foreign keys on every connection.
+        self.create()
+        with self.store._connect() as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        with self.assertRaises(sqlite3.IntegrityError):
+            with self.store._connect(write=True) as conn:
+                conn.execute(
+                    """INSERT INTO routine_occurrences
+                       (id, routine_id, project_id, room_id, occurrence_key, kind, created_at,
+                        scheduled_at, updated_at, spec, team_revision, routine_revision, status)
+                       VALUES (?, ?, ?, ?, 'manual:orphan', 'manual', ?, ?, ?, '{}', 'rev', 1, 'pending')""",
+                    (str(uuid4()), str(uuid4()), self.project, self.room,
+                     self.start.isoformat(), self.start.isoformat(), self.start.isoformat()),
+                )
+
+        # FeishuStore writable connections use WAL + FK; observed_chat_types stays read-only.
+        feishu_store = FeishuStore(self.path.parent / "feishu")
+        with feishu_store.db() as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(feishu_store.observed_chat_types("cli_test", ["oc_test"]), {})
+
+        # RemoteStore writable connections use WAL + FK.
+        remote_store = RemoteStore(self.path.parent / "remote")
+        with remote_store.db() as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

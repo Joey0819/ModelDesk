@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from . import groups, projects, workbench
 from .autonomy import STATES, delivery_of
+from .member_capabilities import assert_routine_capabilities, validate_routine_capabilities
 from .remote_access import require_local
 from .routine_designer import (
     DesignRequest,
@@ -249,6 +250,7 @@ def routine_view(room, routine):
     return {
         **routine,
         "team_changed": routine["team_revision"] != room["team_revision"],
+        "capability_issues": validate_routine_capabilities(room, routine),
         "readiness": routine_readiness(routine),
         "telemetry": store.telemetry(room["project_id"], room["id"], routine["id"]),
         "open_proposals": [proposal_view(routine, item) for item in proposals],
@@ -338,7 +340,9 @@ async def create_routine(room_id: UUID, body: CreateRoutine, request: Request, p
     native = mutation_authority(request)
     with groups.store.lock, routine_errors():
         room = room_in_project(project_id, room_id)
-        routine = store.create(room["project_id"], room["id"], body.model_dump(mode="json", exclude={"client_request_id"}),
+        spec = body.model_dump(mode="json", exclude={"client_request_id"})
+        assert_routine_capabilities(room, spec)
+        routine = store.create(room["project_id"], room["id"], spec,
                                room["team_revision"], body.client_request_id, allow_native=native)
     return routine_view(room, routine)
 
@@ -348,9 +352,10 @@ async def update_routine(room_id: UUID, routine_id: UUID, body: UpdateRoutine, r
     native = mutation_authority(request)
     with groups.store.lock, routine_errors():
         room = room_in_project(project_id, room_id)
+        spec = body.model_dump(mode="json", exclude={"expected_revision", "change_note"})
+        assert_routine_capabilities(room, spec)
         note = (body.change_note or "").strip() or "手动更新"
-        routine = store.update(room["project_id"], room["id"], routine_id,
-                               body.model_dump(mode="json", exclude={"expected_revision", "change_note"}),
+        routine = store.update(room["project_id"], room["id"], routine_id, spec,
                                room["team_revision"], body.expected_revision, allow_native=native, change_note=note)
     worker.wake.set()
     return routine_view(room, routine)
@@ -361,8 +366,11 @@ async def set_enabled(room_id: UUID, routine_id: UUID, body: SetEnabled, request
     native = mutation_authority(request)
     with groups.store.lock, routine_errors():
         room = room_in_project(project_id, room_id)
-        if body.enabled and store.get(room["project_id"], room["id"], routine_id)["team_revision"] != room["team_revision"]:
-            raise HTTPException(409, "群成员已更新，请检查并重新保存例行任务，再开启")
+        if body.enabled:
+            existing = store.get(room["project_id"], room["id"], routine_id)
+            if existing["team_revision"] != room["team_revision"]:
+                raise HTTPException(409, "群成员已更新，请检查并重新保存例行任务，再开启")
+            assert_routine_capabilities(room, existing)
         routine = store.set_enabled(room["project_id"], room["id"], routine_id, body.enabled,
                                     body.expected_revision, allow_native=native)
     worker.wake.set()
@@ -374,6 +382,9 @@ async def run_routine(room_id: UUID, routine_id: UUID, body: RunRoutine, request
     native = mutation_authority(request)
     with groups.store.lock, routine_errors():
         room = room_in_project(project_id, room_id)
+        existing = store.get(room["project_id"], room["id"], routine_id)
+        if existing["team_revision"] == room["team_revision"]:
+            assert_routine_capabilities(room, existing)
         run = store.manual_run(
             room["project_id"], room["id"], routine_id, body.client_request_id, allow_native=native,
             correlation_key=body.correlation_key, input_note=body.input_note, resume_case=body.resume_case,
@@ -546,6 +557,8 @@ class RoutineWorker:
             routine = self.store.get(run["project_id"], run["room_id"], run["routine_id"])
             if not routine.get("auto_reflect"):
                 return
+            if validate_routine_capabilities(room, routine):
+                return
             runs_evidence, feedback_evidence = _collect_reflection_evidence(room, routine)
             analysis = await reflect_on_routine(room, routine, runs_evidence, feedback_evidence)
             if analysis["changed"]:
@@ -586,6 +599,10 @@ class RoutineWorker:
             raise StaleOccurrence("项目群已无法使用，本次运行已跳过") from error
         if room["team_revision"] != run["team_revision"]:
             raise StaleOccurrence("群成员已更新，请检查成员后重新保存例行任务")
+        try:
+            assert_routine_capabilities(room, run["spec"])
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
         if run["spec"]["allow_native"] and not native_authorized(run):
             raise StaleOccurrence("手机触发的卡片不能运行需要本机执行权限的例行任务")
         if verified_job(run, message, workbench.manager) is not None:
@@ -619,3 +636,12 @@ class RoutineWorker:
 
 
 worker = RoutineWorker(store)
+
+
+def _room_delete_guard(room):
+    if store.has_room(room["project_id"], room["id"]):
+        return "该群拥有例行任务，不能删除"
+    return None
+
+
+groups.register_delete_guard("routines", _room_delete_guard)

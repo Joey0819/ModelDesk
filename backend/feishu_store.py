@@ -440,6 +440,7 @@ class FeishuStore:
         db.row_factory = sqlite3.Row
         db.executescript("""
             PRAGMA journal_mode=WAL;
+            PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, app_id TEXT NOT NULL, message_id TEXT NOT NULL,
                 chat_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS outgoing (id TEXT PRIMARY KEY, event_id TEXT NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL);

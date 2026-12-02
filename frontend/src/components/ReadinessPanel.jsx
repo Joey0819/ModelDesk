@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { API_BASE, apiFetch, REMOTE_CLIENT } from '../api-base';
+import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import { machineShort } from '../machine';
 import { Icon } from './WorkbenchResults';
 import './ReadinessPanel.css';
@@ -33,10 +34,10 @@ export default function ReadinessPanel() {
   }, []);
   useEffect(() => {
     alive.current = true;
-    if (!REMOTE_CLIENT) refresh();
-    const timer = !REMOTE_CLIENT && setInterval(refresh, 30000);
-    return () => { alive.current = false; if (timer) clearInterval(timer); };
-  }, [refresh]);
+    return () => { alive.current = false; };
+  }, []);
+  const pollReadiness = useCallback(() => refresh(false), [refresh]);
+  useAdaptivePoll(pollReadiness, { enabled: !REMOTE_CLIENT, active: false, idleMs: 60000 });
   if (REMOTE_CLIENT) return null;
   return <section className="readiness-panel" aria-label="Agent 当前可用性">
     <header><div><h3>开始前，确认谁可以接手</h3><p>检查连接、执行器和窗口，不发送创作任务。</p></div><button type="button" className="subtle-button" onClick={() => refresh(true)} disabled={loading}><Icon name="refresh" size={14} />{loading ? '检查中…' : '重新检查'}</button></header>

@@ -53,10 +53,40 @@ export function applyEvent(job, event) {
       next.result = { ...job.result, partial: true, tasks };
     }
   }
+  if (['started', 'delivery', 'complete', 'error', 'cancelled'].includes(event.type)) {
+    delete next.outcome_status;
+    delete next.delivery_status;
+  }
   if (event.type === 'complete') { next.status = 'complete'; next.result = event.result; }
   if (event.type === 'error') { next.status = 'error'; next.error = event.message; }
   if (event.type === 'cancelled') next.status = 'cancelled';
   return next;
+}
+
+export function jobOutcomeStatus(job) {
+  if (!job?.status) return job?.outcome_status || 'queued';
+  if (job.status !== 'complete') return job.status;
+  const result = job.result;
+  if (result && typeof result === 'object') {
+    const delivery = result.delivery;
+    if (delivery && typeof delivery === 'object') {
+      const deliveryStatus = delivery.status;
+      if (deliveryStatus === 'blocked') return 'blocked';
+      const validationStatus = delivery.validation?.status;
+      if (deliveryStatus === 'partial' || ['needs_revision', 'unavailable'].includes(validationStatus)) {
+        return 'partial';
+      }
+      if (['planning', 'working', 'assembling'].includes(deliveryStatus)) return 'running';
+      if (deliveryStatus === 'complete') return 'complete';
+    }
+    if (result.partial_failure || result.partial) return 'partial';
+    return 'complete';
+  }
+  if (job.outcome_status) return job.outcome_status;
+  if (job.delivery_status === 'blocked') return 'blocked';
+  if (job.delivery_status === 'partial') return 'partial';
+  if (['planning', 'working', 'assembling'].includes(job.delivery_status)) return 'running';
+  return 'complete';
 }
 
 export function hydrateJob(saved) {

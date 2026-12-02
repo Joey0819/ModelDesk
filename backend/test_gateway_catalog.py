@@ -146,7 +146,7 @@ class GatewayCatalogTests(unittest.IsolatedAsyncioTestCase):
         read = AsyncMock(side_effect=[old, old, available, available, available, available])
         data = directory("gemini-current")
         fetch = AsyncMock(side_effect=[data, data, ValueError("offline")])
-        with patch.object(workbench, "subscription_catalog", read), patch.object(catalog, "fetch_catalog", fetch), \
+        with patch.object(catalog, "subscription_catalog", read), patch.object(catalog, "fetch_catalog", fetch), \
              patch.object(catalog.asyncio, "sleep", new_callable=AsyncMock):
             result = await catalog.refresh_gateway_catalog("antigravity")
             self.assertTrue(result["updated"])
@@ -162,7 +162,7 @@ class GatewayCatalogTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_refresh_without_cache_retains_the_live_registry(self):
         entries = [{"id": "gemini-account", "owned_by": "antigravity"}, {"id": "gpt-account", "owned_by": "openai"}]
-        with patch.object(workbench, "subscription_catalog", new=AsyncMock(return_value=entries)), \
+        with patch.object(catalog, "subscription_catalog", new=AsyncMock(return_value=entries)), \
              patch.object(catalog, "fetch_catalog", new=AsyncMock(side_effect=httpx.ConnectError("offline"))), \
              patch.object(catalog, "install_catalog") as install:
             result = await catalog.refresh_gateway_catalog()
@@ -185,7 +185,7 @@ class GatewayCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(catalog.install_catalog(self.config, active_data))
         raw = self.config.read_bytes()
         source = Path(yaml.safe_load(raw)["models"]["catalog"])
-        with patch.object(workbench, "subscription_catalog", new=AsyncMock(return_value=["gemini-account", "gemini-actual-only"])), \
+        with patch.object(catalog, "subscription_catalog", new=AsyncMock(return_value=["gemini-account", "gemini-actual-only"])), \
              patch.object(catalog, "fetch_catalog", new=AsyncMock(side_effect=ValueError("offline"))), \
              patch.object(catalog, "install_catalog") as install:
             result = await catalog.refresh_gateway_catalog("antigravity")
@@ -212,7 +212,7 @@ class GatewayCatalogTests(unittest.IsolatedAsyncioTestCase):
                     source.symlink_to(content)
                 elif content is not None:
                     source.write_bytes(content)
-                with patch.object(workbench, "subscription_catalog", new=AsyncMock(return_value=["gemini-account"])), \
+                with patch.object(catalog, "subscription_catalog", new=AsyncMock(return_value=["gemini-account"])), \
                      patch.object(catalog, "fetch_catalog", new=AsyncMock(side_effect=ValueError("offline"))), \
                      patch.object(catalog, "MAX_BYTES", len(good)):
                     result = await catalog.refresh_gateway_catalog("antigravity")
@@ -221,7 +221,7 @@ class GatewayCatalogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("stale", result)
 
     async def test_local_registry_failure_remains_stale(self):
-        with patch.object(workbench, "subscription_catalog", new=AsyncMock(side_effect=httpx.ConnectError("offline"))), \
+        with patch.object(catalog, "subscription_catalog", new=AsyncMock(side_effect=httpx.ConnectError("offline"))), \
              patch.object(catalog, "fetch_catalog", new_callable=AsyncMock) as fetch:
             result = await catalog.refresh_gateway_catalog("antigravity")
         self.assertTrue(result["stale"])
@@ -231,7 +231,7 @@ class GatewayCatalogTests(unittest.IsolatedAsyncioTestCase):
         fetch.assert_not_awaited()
 
     async def test_unchanged_entitlement_never_reports_new_models(self):
-        with patch.object(workbench, "subscription_catalog", new=AsyncMock(return_value=["gemini-old"])), \
+        with patch.object(catalog, "subscription_catalog", new=AsyncMock(return_value=["gemini-old"])), \
              patch.object(catalog, "fetch_catalog", new=AsyncMock(return_value=directory("gemini-new"))), \
              patch.object(catalog.asyncio, "sleep", new_callable=AsyncMock):
             result = await catalog.refresh_gateway_catalog("antigravity")
@@ -246,7 +246,7 @@ class GatewayCatalogTests(unittest.IsolatedAsyncioTestCase):
         api = {"id": "gemini-api-only", "owned_by": "google"}
         codex = {"id": "gpt-new", "owned_by": "openai"}
         read = AsyncMock(side_effect=[[api], [codex, api], [codex, api, google]])
-        with patch.object(workbench, "subscription_catalog", read), \
+        with patch.object(catalog, "subscription_catalog", read), \
              patch.object(catalog, "fetch_catalog", new=AsyncMock(return_value=json.dumps(doc).encode())), \
              patch.object(catalog.asyncio, "sleep", new_callable=AsyncMock):
             result = await catalog.refresh_gateway_catalog()
@@ -257,7 +257,7 @@ class GatewayCatalogTests(unittest.IsolatedAsyncioTestCase):
     async def test_refresh_sees_account_change_even_when_public_directory_is_unchanged(self):
         data = directory("gemini-new")
         self.assertTrue(catalog.install_catalog(self.config, data))
-        with patch.object(workbench, "subscription_catalog", new=AsyncMock(side_effect=[["gemini-old"], ["gemini-new"]])), \
+        with patch.object(catalog, "subscription_catalog", new=AsyncMock(side_effect=[["gemini-old"], ["gemini-new"]])), \
              patch.object(catalog, "fetch_catalog", new=AsyncMock(return_value=data)):
             result = await catalog.refresh_gateway_catalog("antigravity")
         self.assertTrue(result["updated"])

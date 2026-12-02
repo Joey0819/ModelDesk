@@ -579,3 +579,85 @@ class RoutineTests(unittest.IsolatedAsyncioTestCase):
                     denied = await phone.post(self.path + suffix, params=self.params, headers=headers, json=payload)
                     self.assertEqual(denied.status_code, 403, denied.text)
 
+    async def test_text_only_antigravity_routine_with_media_is_rejected_upfront_not_auto_reflected(self):
+        antigravity_team = self.teams.put(TeamRequest(
+            name="公众号创作",
+            project_id=self.project_id,
+            coordinator_model="agent:antigravity:gemini-4-neon-high",
+            members=[
+                {"id": "writer", "name": "创作者", "kind": "model", "model": "agent:antigravity:gemini-4-hydrogen-high", "role": "写稿"},
+                {"id": "artist", "name": "绘画者", "kind": "image", "model": "gpt-image-2.6", "role": "生图"},
+                {"id": "layout", "name": "排版者", "kind": "model", "model": "agent:antigravity:gemini-4-argon-high", "role": "排版"},
+            ],
+        ))
+        room = self.rooms.create(
+            groups.RoomRequest(title="公众号创作项目群", team_id=antigravity_team["id"], project_id=self.project_id),
+            self.teams,
+        )
+        path = f"/api/groups/{room['id']}/routines"
+        illustrated_spec = {
+            **self.spec,
+            "name": "每周创建AI知识公众号文章",
+            "goal": "我想得到一个图文并茂的AI热点文章的公众号文章",
+            "auto_reflect": True,
+            "client_request_id": str(uuid4()),
+        }
+        # Upfront structural rejection on creation: zero routines or jobs created.
+        rejected = await self.client.post(path, params=self.params, headers=self.origin, json=illustrated_spec)
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        self.assertIn("纯文本", rejected.json()["detail"])
+        self.assertEqual(self.jobs.jobs, {})
+
+        # Pure-text routine on the same room without media or image coordinator is still allowed when team is text-compatible.
+        text_only_team = self.teams.put(TeamRequest(
+            name="纯文本研究组",
+            project_id=self.project_id,
+            coordinator_model="agent:antigravity:gemini-4-neon-high",
+            members=[
+                {"id": "writer", "name": "创作者", "kind": "model", "model": "agent:antigravity:gemini-4-hydrogen-high", "role": "写稿"},
+                {"id": "editor", "name": "编辑", "kind": "model", "model": "agent:antigravity:gemini-4-argon-high", "role": "润色"},
+            ],
+        ))
+        text_room = self.rooms.create(
+            groups.RoomRequest(title="纯文本研究群", team_id=text_only_team["id"], project_id=self.project_id),
+            self.teams,
+        )
+        ok_resp = await self.client.post(
+            f"/api/groups/{text_room['id']}/routines",
+            params=self.params,
+            headers=self.origin,
+            json={**self.spec, "client_request_id": str(uuid4())},
+        )
+        self.assertEqual(ok_resp.status_code, 201, ok_resp.text)
+        self.assertEqual(ok_resp.json()["capability_issues"], [])
+
+        # Legacy already-saved incompatible routine is flagged in view, blocked at run/admission,
+        # and auto_reflect must not attempt prompt-text patching.
+        legacy = self.state.create(
+            room["project_id"],
+            room["id"],
+            {key: value for key, value in illustrated_spec.items() if key != "client_request_id"},
+            room["team_revision"],
+            str(uuid4()),
+            allow_native=True,
+        )
+        listed = (await self.client.get(path, params=self.params)).json()["routines"]
+        self.assertTrue(listed[0]["capability_issues"])
+        run_resp = await self.client.post(
+            f"{path}/{legacy['id']}/run",
+            params=self.params,
+            headers=self.origin,
+            json={"client_request_id": str(uuid4())},
+        )
+        self.assertEqual(run_resp.status_code, 422, run_resp.text)
+
+        queued = self.state.manual_run(room["project_id"], room["id"], legacy["id"], str(uuid4()), now=self.now)
+        with patch.object(routines, "reflect_on_routine", AsyncMock()) as reflect_mock:
+            await self.runner.tick()
+            await self.runner.maybe_auto_reflect(queued)
+        reflect_mock.assert_not_awaited()
+        history = self.state.history(room["project_id"], room["id"], legacy["id"])
+        self.assertEqual(history[0]["status"], "needs_attention")
+        self.assertIn("纯文本", history[0]["detail"])
+        self.assertEqual(self.jobs.jobs, {})
+

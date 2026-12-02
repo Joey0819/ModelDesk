@@ -40,6 +40,15 @@ R1_EXEMPT_FILES = {
     "backend/platform_support.py",    # defines machine_label() itself
 }
 
+# R5 backend all-import SCC ratchet (reduced from 56 / 49 to 40 / 36).
+R5_MAX_SCC_ALL = 40
+R5_MAX_SCC_TOP = 36
+
+# R6 atomic JSON write exemptions: legacy upstream conversation store only.
+R6_ATOMIC_JSON_EXEMPT_FILES = {
+    "backend/storage.py",
+}
+
 
 def _r1_guarded(source_lines, lineno):
     """A line that already consults the platform is allowed to name it."""
@@ -569,6 +578,347 @@ def check_r4():
     return violations
 
 
+def _tarjan_sccs(nodes, adj):
+    """Return strongly connected components sorted by descending size."""
+    index = 0
+    indices = {}
+    lowlink = {}
+    stack = []
+    on_stack = set()
+    sccs = []
+
+    def strongconnect(v):
+        nonlocal index
+        indices[v] = lowlink[v] = index
+        index += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(adj.get(v, ())):
+            if w not in indices:
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elif w in on_stack:
+                lowlink[v] = min(lowlink[v], indices[w])
+        if lowlink[v] == indices[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            sccs.append(sorted(comp))
+
+    for v in sorted(nodes):
+        if v not in indices:
+            strongconnect(v)
+    return sorted(sccs, key=lambda comp: (-len(comp), comp))
+
+
+def _backend_import_sccs(include_subdirs=True):
+    """Compute full-AST (including function-local lazy imports) Tarjan SCCs."""
+    backend_dir = REPO_ROOT / "backend"
+    if not backend_dir.is_dir():
+        return 0, []
+
+    mods = {}
+    for root, dirs, files in os.walk(backend_dir):
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        if not include_subdirs and Path(root) != backend_dir:
+            dirs[:] = []
+            continue
+        for fn in sorted(files):
+            if not fn.endswith(".py") or fn.startswith("test_"):
+                continue
+            path = Path(root) / fn
+            rel = path.relative_to(REPO_ROOT).with_suffix("")
+            parts = list(rel.parts)
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            mods[".".join(parts)] = path
+
+    if not mods:
+        return 0, []
+
+    mod_set = set(mods)
+    adj = {mod: set() for mod in mods}
+    for mod, path in mods.items():
+        pkg_parts = mod.split(".") if path.name == "__init__.py" else mod.split(".")[:-1]
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (SyntaxError, UnicodeDecodeError, OSError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    name = alias.name
+                    if name in mod_set and name != mod:
+                        adj[mod].add(name)
+                    else:
+                        parts = name.split(".")
+                        for cut in range(len(parts) - 1, 0, -1):
+                            cand = ".".join(parts[:cut])
+                            if cand in mod_set and cand != mod:
+                                adj[mod].add(cand)
+                                break
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    trim = len(pkg_parts) - (node.level - 1)
+                    if trim < 0:
+                        continue
+                    base = pkg_parts[:trim]
+                    if node.module:
+                        base = base + node.module.split(".")
+                else:
+                    if not node.module:
+                        continue
+                    base = node.module.split(".")
+                base_mod = ".".join(base)
+                if base_mod in mod_set and base_mod != mod:
+                    adj[mod].add(base_mod)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    cand = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                    if cand in mod_set and cand != mod:
+                        adj[mod].add(cand)
+
+    all_sccs = _tarjan_sccs(mods.keys(), adj)
+    nontrivial = [comp for comp in all_sccs if len(comp) > 1]
+    max_size = len(all_sccs[0]) if all_sccs else 0
+    return max_size, nontrivial
+
+
+def check_r5(max_scc_all=None, max_scc_top=None):
+    """R5 backend-scc: ratchet max full-AST Tarjan SCC size across backend/."""
+    limit_all = R5_MAX_SCC_ALL if max_scc_all is None else max_scc_all
+    limit_top = R5_MAX_SCC_TOP if max_scc_top is None else max_scc_top
+    violations = []
+
+    all_max, all_sccs = _backend_import_sccs(include_subdirs=True)
+    if all_max > limit_all:
+        sample = ", ".join(all_sccs[0][:6]) if all_sccs else ""
+        violations.append(
+            f"R5 backend/**/*.py — 全量 AST（含函数内延迟导入）最大循环依赖 SCC 为 {all_max} 个模块，"
+            f"超过上限 {limit_all}（含 {sample} 等）；修复：通过依赖反转或抽离纯叶子模块打破回边"
+        )
+
+    top_max, top_sccs = _backend_import_sccs(include_subdirs=False)
+    if top_max > limit_top:
+        sample = ", ".join(top_sccs[0][:6]) if top_sccs else ""
+        violations.append(
+            f"R5 backend/*.py — 顶层目录全量 AST 最大循环依赖 SCC 为 {top_max} 个模块，"
+            f"超过上限 {limit_top}（含 {sample} 等）；修复：打破新增的跨模块回边"
+        )
+
+    return violations
+
+
+def _is_write_mode_const(node):
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and any(
+        flag in node.value for flag in ("w", "a", "x", "+")
+    )
+
+
+def _is_bare_write_open(node):
+    """Return True for bare open(..., 'w'...) or path.open('w'...) calls."""
+    if not isinstance(node, ast.Call):
+        return False
+    mode_arg = None
+    if isinstance(node.func, ast.Name) and node.func.id == "open":
+        if len(node.args) >= 2:
+            mode_arg = node.args[1]
+        else:
+            for kw in node.keywords:
+                if kw.arg == "mode":
+                    mode_arg = kw.value
+                    break
+    elif isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+        if isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
+            return False
+        if len(node.args) >= 1:
+            mode_arg = node.args[0]
+        else:
+            for kw in node.keywords:
+                if kw.arg == "mode":
+                    mode_arg = kw.value
+                    break
+    else:
+        return False
+    return _is_write_mode_const(mode_arg)
+
+
+def _json_dump_fp_arg(node):
+    """If node is json.dump(...), return its fp argument node; else None."""
+    if not isinstance(node, ast.Call):
+        return None
+    if not (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr == "dump"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "json"
+    ):
+        return None
+    if len(node.args) >= 2:
+        return node.args[1]
+    for kw in node.keywords:
+        if kw.arg == "fp":
+            return kw.value
+    return None
+
+
+def _has_underscore_key_filter(node):
+    """Return True if AST node contains a negated .startswith('_') guard."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.UnaryOp) and isinstance(child.op, ast.Not):
+            operand = child.operand
+            if (
+                isinstance(operand, ast.Call)
+                and isinstance(operand.func, ast.Attribute)
+                and operand.func.attr == "startswith"
+                and operand.args
+                and isinstance(operand.args[0], ast.Constant)
+                and operand.args[0].value == "_"
+            ):
+                return True
+    return False
+
+
+def _called_local_names(node):
+    names = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            if isinstance(child.func, ast.Name):
+                names.add(child.func.id)
+            elif isinstance(child.func, ast.Attribute):
+                names.add(child.func.attr)
+    return names
+
+
+def check_r6():
+    """R6 storage-and-dto: forbid bare non-atomic json.dump(..., open(..., 'w'))
+    in backend/*.py (exempting documented legacy backend/storage.py) AND enforce
+    that backend/workbench.py list_jobs filters '_'-prefixed internal keys.
+    """
+    violations = []
+    backend_dir = REPO_ROOT / "backend"
+    if not backend_dir.is_dir():
+        return violations
+
+    # 1. Non-atomic json.dump(..., open(..., 'w')) check across backend/*.py
+    for fn in sorted(os.listdir(backend_dir)):
+        if not fn.endswith(".py") or fn.startswith("test_"):
+            continue
+        filepath = backend_dir / fn
+        if not filepath.is_file():
+            continue
+        relpath = os.path.relpath(filepath, REPO_ROOT)
+        if relpath in R6_ATOMIC_JSON_EXEMPT_FILES:
+            continue
+        try:
+            tree = ast.parse(filepath.read_text(encoding="utf-8"), filename=str(filepath))
+        except (SyntaxError, UnicodeDecodeError, OSError):
+            continue
+
+        class BareJsonDumpVisitor(ast.NodeVisitor):
+            def __init__(self):
+                self.scopes = [set()]
+
+            def _is_bare_var(self, name):
+                return any(name in scope for scope in reversed(self.scopes))
+
+            def visit_FunctionDef(self, node):
+                self.scopes.append(set())
+                self.generic_visit(node)
+                self.scopes.pop()
+
+            def visit_AsyncFunctionDef(self, node):
+                self.scopes.append(set())
+                self.generic_visit(node)
+                self.scopes.pop()
+
+            def visit_Assign(self, node):
+                if _is_bare_write_open(node.value):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            self.scopes[-1].add(target.id)
+                self.generic_visit(node)
+
+            def visit_With(self, node):
+                added = []
+                for item in node.items:
+                    if _is_bare_write_open(item.context_expr) and isinstance(item.optional_vars, ast.Name):
+                        self.scopes[-1].add(item.optional_vars.id)
+                        added.append(item.optional_vars.id)
+                for stmt in node.body:
+                    self.visit(stmt)
+                for name in added:
+                    self.scopes[-1].discard(name)
+
+            def visit_Call(self, node):
+                fp = _json_dump_fp_arg(node)
+                if fp is not None and (
+                    _is_bare_write_open(fp)
+                    or (isinstance(fp, ast.Name) and self._is_bare_var(fp.id))
+                ):
+                    violations.append(
+                        f"R6 {relpath}:{node.lineno} — 禁止非原子 json.dump(..., open(..., 'w')) 写入；"
+                        f"修复：改用 backend/execution_store.py 的 save_json() 或 tempfile + os.replace"
+                    )
+                self.generic_visit(node)
+
+        BareJsonDumpVisitor().visit(tree)
+
+    # 2. workbench.list_jobs must filter '_'-prefixed internal keys
+    workbench_path = backend_dir / "workbench.py"
+    if workbench_path.is_file():
+        try:
+            wb_tree = ast.parse(workbench_path.read_text(encoding="utf-8"), filename=str(workbench_path))
+        except (SyntaxError, UnicodeDecodeError, OSError):
+            wb_tree = None
+        if wb_tree is not None:
+            top_funcs = {
+                node.name: node
+                for node in wb_tree.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            list_jobs_fn = top_funcs.get("list_jobs")
+            if list_jobs_fn is None:
+                violations.append(
+                    "R6 backend/workbench.py — 未找到 list_jobs()，无法校验 `_` 前缀内部键过滤"
+                )
+            else:
+                direct_ok = _has_underscore_key_filter(list_jobs_fn)
+                calls = _called_local_names(list_jobs_fn)
+                helper_ok = False
+                if "public_job_summary" in calls:
+                    if "public_job_summary" not in top_funcs:
+                        # Imported or external helper named public_job_summary(...)
+                        helper_ok = True
+                    else:
+                        # Transitive check over local helper functions called by public_job_summary
+                        visited = set()
+                        queue = ["public_job_summary"]
+                        while queue:
+                            fname = queue.pop()
+                            if fname in visited or fname not in top_funcs:
+                                continue
+                            visited.add(fname)
+                            fn_node = top_funcs[fname]
+                            if _has_underscore_key_filter(fn_node):
+                                helper_ok = True
+                                break
+                            queue.extend(_called_local_names(fn_node) - visited)
+                if not (direct_ok or helper_ok):
+                    violations.append(
+                        f"R6 backend/workbench.py:{list_jobs_fn.lineno} — "
+                        f"list_jobs() 未过滤 `_` 前缀内部键（可能泄漏 _skill_snapshots 等内部状态）；"
+                        f"修复：通过 public_job_summary(job) 投影或显式过滤 `not key.startswith('_')`"
+                    )
+
+    return violations
+
+
 # ── Registry ─────────────────────────────────────────────────────────
 
 REGISTRY = {
@@ -576,6 +926,8 @@ REGISTRY = {
     "R2": check_r2,
     "R3": check_r3,
     "R4": check_r4,
+    "R5": check_r5,
+    "R6": check_r6,
 }
 
 
@@ -651,6 +1003,12 @@ def main():
         print(f"R2 违规数: {sum(1 for v in all_violations if v.startswith('R2 '))}")
         print(f"R3 违规数: {sum(1 for v in all_violations if v.startswith('R3 '))}")
         print(f"R4 违规数: {sum(1 for v in all_violations if v.startswith('R4 '))}")
+        r5_all_max, _ = _backend_import_sccs(include_subdirs=True)
+        r5_top_max, _ = _backend_import_sccs(include_subdirs=False)
+        print(f"R5 最大 SCC (backend/**/*.py): {r5_all_max} / 上限 {R5_MAX_SCC_ALL}")
+        print(f"R5 最大 SCC (backend/*.py):    {r5_top_max} / 上限 {R5_MAX_SCC_TOP}")
+        print(f"R5 违规数: {sum(1 for v in all_violations if v.startswith('R5 '))}")
+        print(f"R6 违规数: {sum(1 for v in all_violations if v.startswith('R6 '))}")
         print(f"总违规数:  {len(all_violations)}")
 
     sys.exit(1 if all_violations else 0)

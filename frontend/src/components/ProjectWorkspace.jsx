@@ -1,9 +1,9 @@
 import ModelPicker from './ModelPicker';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { workbenchApi } from '../api';
-import { applyEvent, hydrateJob } from '../workbench-state';
+import { applyEvent, hydrateJob, jobOutcomeStatus } from '../workbench-state';
 import { Icon, Markdown, JobOutput, StagePending, ResultProvenance } from './WorkbenchResults';
-import { readConversationDrafts, reviewContinuation } from '../workbench-sessions';
+import { readUiMapEntry, readUiPrefs, reviewContinuation, writeUiMapEntry, writeUiPref } from '../workbench-sessions';
 import WorkspaceDialog from './WorkspaceDialog';
 import './ProjectWorkspace.css';
 
@@ -17,7 +17,7 @@ const SCOPES = {
   selected: ['指定文件', '选择需要审查的文件，适用于 Git 与普通文件夹。'],
 };
 const ENGINES = { chat: '独立审查', council: '匿名互评', camel: '角色讨论', crewai: '分工审查' };
-const JOB_STATUS = { queued: '等待开始', running: '审查中', complete: '已完成', completed: '已完成', error: '失败', failed: '失败', cancelled: '已停止', interrupted: '已中断' };
+const JOB_STATUS = { queued: '等待开始', running: '审查中', complete: '已完成', completed: '已完成', partial: '部分完成', blocked: '受阻', error: '失败', failed: '失败', cancelled: '已停止', interrupted: '已中断' };
 const isActive = (job) => ['queued', 'running'].includes(job?.status);
 const formatDate = (date) => date ? new Date(date).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
 const readable = (value) => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value, null, 2);
@@ -68,10 +68,9 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
   const [engine, setEngine] = useState('council');
   const [chairman, setChairman] = useState('gpt-6.1-sol');
   const [rounds, setRounds] = useState(2);
-  const projectDrafts = useRef(readConversationDrafts(localStorage, 'modeldesk.project-drafts.v1'));
-  const [prompt, setPrompt] = useState(() => projectDrafts.current[projectId] || '');
-  const [rememberReview, setRememberReview] = useState(() => localStorage.getItem('modeldesk.reviewMemory') !== 'false');
-  const [reviewId, setReviewId] = useState(() => initialReviewId || (initialProjectId ? null : localStorage.getItem('modeldesk.reviewJob')) || null);
+  const [prompt, setPrompt] = useState(() => (projectId ? readUiMapEntry('reviewDrafts', projectId, localStorage) : '') || '');
+  const [rememberReview, setRememberReview] = useState(() => readUiPrefs(localStorage).reviewMemory !== false);
+  const [reviewId, setReviewId] = useState(() => initialReviewId || (initialProjectId ? null : readUiPrefs(localStorage).reviewJob) || null);
   const [job, setJob] = useState(null);
   const [starting, setStarting] = useState(false);
   const [canceling, setCanceling] = useState(false);
@@ -140,8 +139,7 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
   }, []);
   useEffect(() => {
     if (!projectId) return;
-    projectDrafts.current = { ...projectDrafts.current, [projectId]: prompt };
-    localStorage.setItem('modeldesk.project-drafts.v1', JSON.stringify(projectDrafts.current));
+    writeUiMapEntry('reviewDrafts', projectId, prompt || null, localStorage);
   }, [projectId, prompt]);
   useEffect(() => { loadProjects(); }, [loadProjects]);
   useEffect(() => {
@@ -153,7 +151,7 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
   useEffect(() => {
     if (!projectId) return;
     let disposed = false;
-    workbenchApi.getProject(projectId).then((loaded) => { if (disposed) return; setProject(loaded); setLoadingProject(false); localStorage.setItem('modeldesk.project', loaded.id); if (!loaded.git?.available) setScope('selected'); }).catch((failure) => { if (!disposed) { setError(failure.message); setLoadingProject(false); } });
+    workbenchApi.getProject(projectId).then((loaded) => { if (disposed) return; setProject(loaded); setLoadingProject(false); if (!loaded.git?.available) setScope('selected'); }).catch((failure) => { if (!disposed) { setError(failure.message); setLoadingProject(false); } });
     return () => { disposed = true; };
   }, [projectId]);
   useEffect(() => {
@@ -163,7 +161,7 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
       if (disposed || saved.mode !== 'review') return;
       setJob(hydrateJob(saved)); setProjectId(saved.project_id); setEngine(saved.engine); setView('results'); setStreamError(false);
       modelHandler.current(saved.models); if (saved.chairman) setChairman(saved.chairman); if (saved.rounds) setRounds(saved.rounds);
-      localStorage.setItem('modeldesk.reviewJob', saved.id);
+      writeUiPref('reviewJob', saved.id, localStorage);
       if (saved.snapshot_id) workbenchApi.getSnapshot(saved.project_id, saved.snapshot_id).then((loaded) => { if (!disposed) { setSnapshot(loaded); setScope(loaded.scope); setBaseRef(loaded.base_ref || ''); } }).catch((failure) => { if (!disposed) setError(failure.message); });
       if (!isActive(saved)) return;
       stream = workbenchApi.events(saved.id, Math.max(0, ...(saved.events || []).map((event) => event.seq || 0))); streamRef.current = stream;
@@ -175,12 +173,12 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
         if (['complete', 'error', 'cancelled'].includes(event.type)) { stream.close(); workbenchApi.getJob(saved.id).then((full) => { if (!disposed) setJob(hydrateJob(full)); }).catch(() => {}); onRefresh(); }
       };
       stream.onerror = () => { if (!disposed) setStreamError(true); };
-    }).catch((failure) => { if (!disposed) { setError(failure.message); setReviewId(null); localStorage.removeItem('modeldesk.reviewJob'); } });
+    }).catch((failure) => { if (!disposed) { setError(failure.message); setReviewId(null); writeUiPref('reviewJob', undefined, localStorage); } });
     return () => { disposed = true; stream?.close(); streamRef.current = null; };
   }, [reviewId, onRefresh]);
 
-  const clearReview = () => { reviewNavigation.current += 1; setReviewId(null); setJob(null); setView('setup'); setFocus(null); setStreamError(false); localStorage.removeItem('modeldesk.reviewJob'); };
-  const selectProject = (item) => { if (item.id === projectId) return; onSelectSharedProject?.(item.id); clearReview(); setProject(null); setSnapshot(null); setFiles([]); setFileSearch(''); setBaseRef(''); setScope('working'); setLoadingProject(true); setProjectId(item.id); setPrompt(projectDrafts.current[item.id] || ''); setError(''); };
+  const clearReview = () => { reviewNavigation.current += 1; setReviewId(null); setJob(null); setView('setup'); setFocus(null); setStreamError(false); writeUiPref('reviewJob', undefined, localStorage); };
+  const selectProject = (item) => { if (item.id === projectId) return; onSelectSharedProject?.(item.id); clearReview(); setProject(null); setSnapshot(null); setFiles([]); setFileSearch(''); setBaseRef(''); setScope('working'); setLoadingProject(true); setProjectId(item.id); setPrompt(readUiMapEntry('reviewDrafts', item.id, localStorage) || ''); setError(''); };
   const openReview = (item) => { if (reviewId === item.id) { setView('results'); return; } reviewNavigation.current += 1; setJob(null); setSnapshot(null); setResultTab('findings'); setReviewId(item.id); setError(''); };
   const refreshProject = async () => { if (!projectId) return; setLoadingProject(true); setError(''); try { const loaded = await workbenchApi.getProject(projectId); setProject(loaded); } catch (failure) { setError(failure.message); } finally { setLoadingProject(false); } };
   const addProject = async (event) => {
@@ -191,7 +189,7 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
   };
   const openAdd = () => { setEditingProject(null); setAddName(''); setAddPath(''); setAddOpen(true); };
   const openEdit = () => { setEditingProject(project); setAddName(project.name); setAddPath(project.path); setAddOpen(true); };
-  const unregisterProject = async () => { if (!projectId || running) return; setAdding(true); setError(''); try { await workbenchApi.removeProject(projectId); await loadProjects(); clearReview(); setProjectId(null); setProject(null); setSnapshot(null); setFiles([]); setUnregisterOpen(false); localStorage.removeItem('modeldesk.project'); setProjectNotice('已解除项目登记，原文件夹与代码文件保留。'); } catch (failure) { setError(failure.message); } finally { setAdding(false); } };
+  const unregisterProject = async () => { if (!projectId || running) return; setAdding(true); setError(''); try { await workbenchApi.removeProject(projectId); await loadProjects(); clearReview(); if (projectId === activeProjectId) onSelectSharedProject?.(null); setProjectId(null); setProject(null); setSnapshot(null); setFiles([]); setUnregisterOpen(false); setProjectNotice('已解除项目登记，原文件夹与代码文件保留。'); } catch (failure) { setError(failure.message); } finally { setAdding(false); } };
   const chooseDirectory = async () => { if (!nativeChooser || choosing) return; setChoosing(true); try { const selected = await window.modelDesk.chooseProjectDirectory(); const path = typeof selected === 'string' ? selected : selected?.path; if (path) { setAddPath(path); if (!addName) setAddName(path.split('/').filter(Boolean).pop()); } } catch (failure) { setError(failure.message); } finally { setChoosing(false); } };
   const changeScope = (value) => { setScope(value); setSnapshot(null); setError(''); };
   const toggleFile = (path) => { setFiles((previous) => previous.includes(path) ? previous.filter((file) => file !== path) : [...previous, path]); setSnapshot(null); };
@@ -224,14 +222,14 @@ export default function ProjectWorkspace({ status, jobs, models, onModelsChange,
               <div className="scope-preview-action"><span>{snapshot ? '范围改变后，请重新预览。' : '下一步会显示纳入、排除与截断的代码。'}</span><button className={snapshot ? 'subtle-button' : 'primary-button'} disabled={!canPreview} onClick={preview}><Icon name="code" size={16} />{previewing ? '正在生成预览' : snapshot ? '重新预览代码' : '预览要审查的代码'}</button></div>
             </section>
             {snapshot && <><details className="project-snapshot-preview"><summary><Icon name="code" size={18} /><span><strong>代码预览已准备</strong><small>{snapshot.files?.length || 0} 个文件 · {SCOPES[snapshot.scope]?.[0] || snapshot.scope}{snapshot.coverage?.complete === false ? ' · 覆盖范围有限' : ''}</small></span><span className="snapshot-preview-link">查看代码与覆盖范围</span><Icon name="chevron" size={16} /></summary><SnapshotManifest snapshot={snapshot} focus={null} /></details>{!snapshot.files?.length && <div className="project-empty-snapshot"><strong>当前范围没有可审查的代码</strong><p>可以改为“指定文件”，选择需要检查的文件后重新预览。</p><button className="subtle-button" disabled={running} onClick={() => changeScope('selected')}>改为指定文件</button></div>}
-              <section className="review-engine-panel"><header><div><h3>开始代码评审</h3><p>使用上方固定快照，生成带代码位置与依据的评审结果。</p></div></header><div className="review-ready-summary"><Icon name="council" size={19} /><div><strong>{ENGINES[engine]}</strong><span title={models.join(' + ')}>{models.join(' + ') || '尚未选择模型'}</span></div></div><label className="review-prompt-label"><span>希望重点检查什么？（可选）</span><textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} disabled={running} placeholder="例如：错误处理、数据丢失、权限问题。" rows={2} /></label><label className="review-context-memory"><input type="checkbox" checked={rememberReview} disabled={running} onChange={(event) => { setRememberReview(event.target.checked); localStorage.setItem('modeldesk.reviewMemory', String(event.target.checked)); }} /><span>接续此项目的评审上下文</span><small>{rememberReview && priorReview ? '引用已完成评审，旧快照会标注' : '本次独立评审'}</small></label>
+              <section className="review-engine-panel"><header><div><h3>开始代码评审</h3><p>使用上方固定快照，生成带代码位置与依据的评审结果。</p></div></header><div className="review-ready-summary"><Icon name="council" size={19} /><div><strong>{ENGINES[engine]}</strong><span title={models.join(' + ')}>{models.join(' + ') || '尚未选择模型'}</span></div></div><label className="review-prompt-label"><span>希望重点检查什么？（可选）</span><textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} disabled={running} placeholder="例如：错误处理、数据丢失、权限问题。" rows={2} /></label><label className="review-context-memory"><input type="checkbox" checked={rememberReview} disabled={running} onChange={(event) => { setRememberReview(event.target.checked); writeUiPref('reviewMemory', event.target.checked, localStorage); }} /><span>接续此项目的评审上下文</span><small>{rememberReview && priorReview ? '引用已完成评审，旧快照会标注' : '本次独立评审'}</small></label>
                 <details className="review-advanced-options"><summary>调整审查方式与模型<Icon name="chevron" size={15} /></summary><div className="review-engine-options">{Object.entries(ENGINES).map(([value, label]) => <button key={value} className={engine === value ? 'selected' : ''} onClick={() => setEngine(value)} disabled={running}><strong>{label}</strong><span>{value === 'chat' ? '模型独立检查' : value === 'council' ? '回答、互评与综合' : value === 'camel' ? '研究员与审稿人' : '起草与复核'}</span></button>)}</div><ReviewModels catalog={status?.models || []} models={models} onChange={onModelsChange} disabled={running} /><div className="review-options-row">{engine === 'council' && <div className="inline-setting"><span>主席模型</span><ModelPicker label="代码评审主席模型" value={chairman} onChange={setChairman} disabled={running} /></div>}{engine === 'camel' && <label className="inline-setting"><span>讨论轮数</span><select value={rounds} onChange={(event) => setRounds(Number(event.target.value))} disabled={running}>{[1, 2, 3, 4, 5, 6].map((round) => <option key={round} value={round}>{round} 轮</option>)}</select></label>}</div></details>
                 {!validModels && <p className="review-selection-warning" role="status">{['camel', 'crewai'].includes(engine) ? '此方式需要恰好两个模型，请展开上方设置调整。' : `请展开上方设置，至少选择 ${engine === 'chat' ? 1 : 2} 个模型。`}</p>}{!status?.gateway?.online && <p className="review-selection-warning">本地网关未连接，请在账户与连接中检查状态。</p>}{!engineAvailable && <p className="review-selection-warning">当前审查方式尚未就绪，请展开设置选择其他方式。</p>}
                 <div className="review-submit-bar"><div><strong>使用已预览快照 {snapshot.id.slice(0, 8)}</strong><span>模型根据这份实际代码提供意见，结论仍需复核。</span></div><button className="primary-button" disabled={!snapshot.files?.length || starting || running || !validModels || !engineAvailable || !status?.gateway?.online} onClick={startReview}><Icon name="council" size={16} />{starting ? '正在启动' : '开始代码评审'}</button></div>
               </section>
             </>}
             <details className="project-management-options"><summary>项目设置与 Git 状态<Icon name="chevron" size={15} /></summary><div className="project-registration-actions"><button className="subtle-button" disabled={running} onClick={openEdit}>编辑项目登记</button><button className="subtle-button" disabled={running} onClick={() => setUnregisterOpen(true)}>解除登记</button></div>{project.git?.available && <section className="repository-changes"><strong>Git 工作区状态</strong><pre>{project.git.status?.length ? readable(project.git.status) : '当前没有工作区改动。'}</pre></section>}</details>
-          </> : <div className="project-review-history"><div className="project-review-list">{currentJobs.length ? currentJobs.map((item) => <button className={item.id === reviewId ? 'selected' : ''} key={item.id} onClick={() => openReview(item)} title={item.prompt || `${ENGINES[item.engine] || '代码评审'} · ${formatDate(item.created_at)}`}><strong>{item.prompt || ENGINES[item.engine] || '代码评审'}</strong><span>{JOB_STATUS[item.status] || item.status}</span><small>{formatDate(item.created_at)}{item.snapshot_id && ` · 快照 ${item.snapshot_id.slice(0, 8)}`}</small></button>) : <p className="result-note">此项目尚无评审记录。回到“准备评审”，预览代码后即可开始。</p>}</div>{job ? <section className="selected-review"><header><div><strong>{ENGINES[job.engine]}代码评审</strong><span>{JOB_STATUS[job.status] || job.status} · {formatDate(job.created_at)}</span></div><div>{running && <button className="stop-button" disabled={canceling} onClick={cancelReview}><Icon name="stop" size={14} />{canceling ? '正在停止' : '停止评审'}</button>}{onOpenArtifacts && <button className="primary-button" onClick={() => onOpenArtifacts(job)}><Icon name="layers" size={16} />打开成果</button>}<button className="subtle-button" onClick={() => download(job, 'md')}><Icon name="export" size={15} />Markdown</button><button className="subtle-button" onClick={() => download(job, 'json')}>JSON</button></div></header>{job.error && <div className="output-error">{job.error}</div>}{streamError && running && <div className="stream-warning">实时连接暂时中断，正在重连；后台评审继续执行。</div>}<ReviewResult job={job} snapshot={snapshot} resultTab={resultTab} onResultTab={setResultTab} onFocusFinding={setFocus} focus={focus} /><ResultProvenance job={job} /></section> : reviewId ? <StagePending text="正在恢复评审记录" running /> : <div className="review-history-empty"><Icon name="council" size={30} /><p>选择一条记录，查看问题、上下文与模型原始评审。</p></div>}</div>}
+          </> : <div className="project-review-history"><div className="project-review-list">{currentJobs.length ? currentJobs.map((item) => { const outcome = jobOutcomeStatus(item); return <button className={item.id === reviewId ? 'selected' : ''} key={item.id} onClick={() => openReview(item)} title={item.prompt || `${ENGINES[item.engine] || '代码评审'} · ${formatDate(item.created_at)}`}><strong>{item.prompt || ENGINES[item.engine] || '代码评审'}</strong><span className={`status-${outcome}`}>{JOB_STATUS[outcome] || outcome}</span><small>{formatDate(item.created_at)}{item.snapshot_id && ` · 快照 ${item.snapshot_id.slice(0, 8)}`}</small></button>; }) : <p className="result-note">此项目尚无评审记录。回到“准备评审”，预览代码后即可开始。</p>}</div>{job ? <section className="selected-review"><header><div><strong>{ENGINES[job.engine]}代码评审</strong><span>{JOB_STATUS[jobOutcomeStatus(job)] || jobOutcomeStatus(job)} · {formatDate(job.created_at)}</span></div><div>{running && <button className="stop-button" disabled={canceling} onClick={cancelReview}><Icon name="stop" size={14} />{canceling ? '正在停止' : '停止评审'}</button>}{onOpenArtifacts && <button className="primary-button" onClick={() => onOpenArtifacts(job)}><Icon name="layers" size={16} />打开成果</button>}<button className="subtle-button" onClick={() => download(job, 'md')}><Icon name="export" size={15} />Markdown</button><button className="subtle-button" onClick={() => download(job, 'json')}>JSON</button></div></header>{job.error && <div className="output-error">{job.error}</div>}{streamError && running && <div className="stream-warning">实时连接暂时中断，正在重连；后台评审继续执行。</div>}<ReviewResult job={job} snapshot={snapshot} resultTab={resultTab} onResultTab={setResultTab} onFocusFinding={setFocus} focus={focus} /><ResultProvenance job={job} /></section> : reviewId ? <StagePending text="正在恢复评审记录" running /> : <div className="review-history-empty"><Icon name="council" size={30} /><p>选择一条记录，查看问题、上下文与模型原始评审。</p></div>}</div>}
         </>}
       </div>
     </div>

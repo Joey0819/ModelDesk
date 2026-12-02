@@ -206,9 +206,21 @@ def read_managed_cache(config_path):
     return None
 
 
-async def listed_models(providers):
-    from .workbench import subscription_catalog
+GATEWAY = "http://127.0.0.1:8317/v1"
 
+
+async def subscription_catalog(with_metadata=False):
+    async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
+        response = await client.get(GATEWAY + "/models")
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise ValueError("网关没有返回有效的模型目录")
+        entries = {item["id"]: item for item in data["data"] if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()}
+        return [entries[key] for key in sorted(entries)] if with_metadata else sorted(entries)
+
+
+async def listed_models(providers):
     entries = await subscription_catalog(with_metadata=True)
     return group_listed_models((subscription_entry(entry) for entry in entries), providers)
 

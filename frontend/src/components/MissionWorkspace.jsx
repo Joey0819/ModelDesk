@@ -14,10 +14,6 @@ import { CopyTextButton } from './ConversationActions';
 import AttachmentComposer from './AttachmentComposer';
 import ContextAttachments from './ContextAttachments';
 import MissionTeamPicker from './MissionTeamPicker';
-import GroupWorkspace from './GroupWorkspace';
-import MuseDesktopPanel from './MuseDesktopPanel';
-import { REMOTE_CLIENT } from '../api-base';
-import { machineShort, hostIsMacos } from '../machine';
 import { teamIssues } from '../mission-teams';
 import './MissionWorkspace.css';
 
@@ -37,21 +33,12 @@ export function MissionPlan({ steps, onChange, editable, models = [] }) {
 
 export default function MissionWorkspace(props) {
   const { activeProjectId } = useProjects();
-  const [mode, setMode] = useState('pipeline');
-  const switchMode = (next) => { if (next !== mode) { props.onClearArtifacts(); setMode(next); } };
   return <section className="automatic-workspace" aria-label="协作工作台">
-    <nav className="collaboration-modes" aria-label="选择协作方式">
-      <button type="button" aria-pressed={mode === 'pipeline'} onClick={() => switchMode('pipeline')}>自定义流水线</button>
-      <button type="button" aria-pressed={mode === 'auto'} onClick={() => switchMode('auto')}>自动协作</button>
-      <span>{mode === 'pipeline' ? '按步骤研究、交叉评审与审阅节点' : '群内自动分工、执行、检查与交付'}</span>
-    </nav>
-    {mode === 'auto' ? <GroupWorkspace key={`auto:${activeProjectId}`} {...props}
-      renderIntegration={(integration) => hostIsMacos(props.status) ? (REMOTE_CLIENT ? <p className="group-remote-muse-note">Muse 原生窗口操作请在{machineShort(props.status)}完成。项目讨论与 Agent 任务可在此继续。</p> : <MuseDesktopPanel {...integration} />) : <p className="group-remote-muse-note">Muse 原生窗口操作仅在 Mac 上可用；当前主机不是 Mac。项目讨论与 Agent 任务可在此继续。</p>} />
-      : <StagedMissionWorkspace key={`pipeline:${activeProjectId}`} {...props} />}
+    <StagedMissionWorkspace key={`pipeline:${activeProjectId}`} {...props} />
   </section>;
 }
 
-function StagedMissionWorkspace({ status, models, onModelsChange, context, onContextChange, jobs, onOpenNavigation, onOpenProjects, onOpenArtifacts, onClearArtifacts, onToggleArtifacts }) {
+function StagedMissionWorkspace({ status, models, onModelsChange, context, onContextChange, jobs, onOpenNavigation, onOpenGroups, onOpenProjects, onOpenArtifacts, onClearArtifacts, onToggleArtifacts }) {
   const { activeProjectId, activeProject, assets, transfers } = useProjects();
   const [saved] = useState(() => readMissionWorkspace(localStorage, activeProjectId));
   const mission = useMissions(activeProjectId, saved.runId);
@@ -112,7 +99,7 @@ function StagedMissionWorkspace({ status, models, onModelsChange, context, onCon
 
 
   return <main className="workspace mission-workspace">
-    <header className="workspace-header"><div className="header-title"><button className="mobile-menu icon-button" aria-label="打开导航" onClick={onOpenNavigation}><Icon name="menu" /></button><span className="mode-header-icon"><Icon name="tasks" size={22} /></span><div><h1>{run?.title || '协作任务'}</h1><span>{activeProject?.name || '独立任务'} · 目标、过程与交付保存在一起</span></div></div><div className="mission-header-actions"><button className="subtle-button" onClick={() => selectRun(null)}><Icon name="plus" size={15} />新建任务</button>{run && <button className="subtle-button" onClick={onToggleArtifacts}><Icon name="panel" size={16} />成果</button>}</div></header>
+    <header className="workspace-header"><div className="header-title"><button className="mobile-menu icon-button" aria-label="打开导航" onClick={onOpenNavigation}><Icon name="menu" /></button><span className="mode-header-icon"><Icon name="tasks" size={22} /></span><div><h1>{run?.title || '协作任务'}</h1><span>{activeProject?.name || '独立任务'} · 目标、过程与交付保存在一起</span></div></div><div className="mission-header-actions">{onOpenGroups && <button type="button" className="subtle-button" onClick={onOpenGroups}><Icon name="group" size={15} />前往项目群自动协作</button>}<button type="button" className="subtle-button" onClick={() => selectRun(null)}><Icon name="plus" size={15} />新建任务</button>{run && <button type="button" className="subtle-button" onClick={onToggleArtifacts}><Icon name="panel" size={16} />成果</button>}</div></header>
     {mission.runs.length > 0 && <div className="mission-history-bar"><Icon name="clock" size={16} /><label><span className="mission-sr-only">搜索协作任务</span><input placeholder="搜索本项目任务" value={query} onChange={(event) => setQuery(event.target.value)} /></label><select aria-label="打开已有协作任务" value={mission.runId || ''} onChange={(event) => selectRun(event.target.value || null)}><option value="">新任务草稿</option>{visibleRuns.map((item) => <option key={item.id} value={item.id}>{RUN_STATUS[item.status] || item.status} · {item.title || item.goal?.slice(0, 50)} · {dateLabel(item.created_at)}</option>)}</select><span>{mission.runs.length} 项</span></div>}
     <div className="mission-content">
       {runTeams.length > 1 && <label className="mission-team-filter"><span>按协作组查看任务</span><select aria-label="筛选任务协作组" value={teamFilter} onChange={(event) => setTeamFilter(event.target.value)}><option value="">全部协作组</option>{runTeams.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>}

@@ -327,3 +327,6 @@ class HarnessManager:
 
 
 manager = HarnessManager()
+
+from .. import groups as _groups
+_groups.register_team_store_provider(lambda: manager.teams)

@@ -148,3 +148,5 @@ The entire flow is async/parallel where possible to minimize latency.
 | R2 | bare-suppression：抑制注释缺 reason/expires 或已过期；零容忍 | scripts/lint_rules.py（含 .github/workflows/rules.yml） |
 | R3 | return-arity：同函数返回元组长度不一致；零容忍 | scripts/lint_rules.py（含 .github/workflows/rules.yml） |
 | R4 | rule-table 自检：CLAUDE.md 规则表与 linter REGISTRY 双向一致性 | scripts/lint_rules.py（含 .github/workflows/rules.yml） |
+| R5 | backend-scc：非测试 backend/**/*.py 全量 AST（含函数内延迟导入）Tarjan 最大强连通分量棘轮（<=40，backend/*.py <=36） | scripts/lint_rules.py（含 .github/workflows/rules.yml） |
+| R6 | storage-and-dto：禁止 backend/*.py 非原子 json.dump(..., open(..., "w"))（豁免历史遗留 backend/storage.py），且 workbench.list_jobs 必须过滤 `_` 前缀内部键 | scripts/lint_rules.py（含 .github/workflows/rules.yml） |

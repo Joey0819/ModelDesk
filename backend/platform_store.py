@@ -17,6 +17,22 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 jieba.setLogLevel(40)
 KINDS = {"prompts", "knowledge", "memories", "agents", "flows", "mcp"}
 TOOL_IDS = {"math", "text_stats", "web_fetch", "web_search", "knowledge_search", "memory_read", "memory_save", "project_read", "mcp_call", "markdown_to_text", "statistics"}
+MAX_PINNED_CHARACTERS = 8000
+
+
+def memory_version(item):
+    value = {key: copy.deepcopy(item.get(key)) for key in (
+        "revision", "updated_at", "name", "content", "project_id", "scope", "memory_type", "pinned", "archived")}
+    value["revision"] = item.get("revision", 1)
+    return value
+
+
+def validate_pinned_budget(records, candidate):
+    active = [item for key, item in records.items() if key != candidate["id"]] + [candidate]
+    active = [item for item in active if item.get("project_id") == candidate.get("project_id")
+              and item.get("pinned") and not item.get("archived")]
+    if len(active) > 20 or sum(len(item["content"]) + len(item["name"]) for item in active) > MAX_PINNED_CHARACTERS:
+        raise HTTPException(422, "固定项目记忆最多 20 条、合计 8000 字符；请精简或取消固定，平台不会截断要求")
 
 
 def timestamp():
@@ -139,7 +155,6 @@ class PlatformStore:
                 item["sha256"] = hashlib.sha256(item["content"].encode()).hexdigest()
                 item["chunks"] = chunks(item["content"])
             if kind == "memories":
-                from .project_memory import memory_version, validate_pinned_budget
                 item["revision"] = existing.get("revision", 1) + 1 if existing else 1
                 item["versions"] = copy.deepcopy(existing.get("versions") or [memory_version(existing)]) if existing else []
                 item["versions"].append(memory_version(item))
@@ -153,11 +168,9 @@ class PlatformStore:
             item = self.get(kind, identifier, allow_archived=True)
             data = self.read()
             if kind == 'memories' and not item.get('versions'):
-                from .project_memory import memory_version
                 item['versions']=[memory_version(item)]
             item.update(archived=archived, updated_at=timestamp())
             if kind == "memories":
-                from .project_memory import memory_version, validate_pinned_budget
                 item["revision"] = item.get("revision", 1) + 1
                 item.setdefault("versions", []).append(memory_version(item))
                 validate_pinned_budget(data[kind], item)
@@ -197,7 +210,6 @@ class PlatformStore:
                 if kind == "knowledge":
                     item.update(sha256=hashlib.sha256(item["content"].encode()).hexdigest(), chunks=chunks(item["content"]))
                 if kind == 'memories':
-                    from .project_memory import memory_version, validate_pinned_budget
                     item['revision']=1
                     item['versions']=[memory_version(item)]
                     validate_pinned_budget(data[kind],item)

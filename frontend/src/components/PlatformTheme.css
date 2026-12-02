@@ -43,7 +43,8 @@
 .modeldesk[data-theme=dark] .job-status { background: #263447; color: #a6b8d5; }
 .modeldesk[data-theme=dark] .status-completed, .modeldesk[data-theme=dark] .status-complete { color: #67c5b1; }
 .modeldesk[data-theme=dark] .status-running, .modeldesk[data-theme=dark] .status-queued { color: #9fb0ff; }
-.modeldesk[data-theme=dark] .status-failed, .modeldesk[data-theme=dark] .status-error { color: #f0958d; }
+.modeldesk[data-theme=dark] .status-partial { color: #e8b86d; }
+.modeldesk[data-theme=dark] .status-blocked, .modeldesk[data-theme=dark] .status-failed, .modeldesk[data-theme=dark] .status-error { color: #f0958d; }
 .modeldesk[data-theme=dark] .history-meta { color: #8c9db8; }
 .modeldesk[data-theme=dark] .mode-header-icon { background: color-mix(in srgb, var(--accent) 16%, #232e3d); color: #a9b8ff; border-color: color-mix(in srgb, var(--accent) 32%, #354258); }
 .modeldesk[data-theme=dark] :is(.illustration-input, .illustration-responses > div, .example-prompt) { background: #232e3d; border-color: #354258; color: #c8d5e9; }

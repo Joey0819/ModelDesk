@@ -3,6 +3,7 @@ import { REMOTE_CLIENT } from '../api-base';
 import { feishuApi } from '../feishu-api';
 import { FEISHU_SETUP_URL, feishuBinding, feishuBody, feishuConnectionStatus, feishuDraft, feishuIssue, feishuSenderIds, roomFeishuSummary, safeFeishuError } from '../feishu-state';
 import { groupApi } from '../group-api';
+import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import { useProjects } from '../project-context';
 import { machineInfo, NEUTRAL_MACHINE } from '../machine';
 import { Icon } from './WorkbenchResults';
@@ -321,15 +322,23 @@ export default function FeishuConnection({ onOpenGroups, onOpenGroupRoom, onOpen
     } catch (failure) { if (alive.current) setLoadError(safeFeishuError(failure, secretRef.current)); }
     finally { if (alive.current) setLoading(false); }
   }, []);
+  const feishuConnecting = ['connecting', 'starting', 'reconnecting'].includes(connection?.status);
+  const pollFeishu = useCallback(() => reload(false), [reload]);
   useEffect(() => {
     alive.current = true;
     if (REMOTE_CLIENT) return () => { alive.current = false; };
     reload(true);
     const onChanged = () => reload(false);
     window.addEventListener('modeldesk-feishu-changed', onChanged);
-    const timer = setInterval(() => reload(), 8000);
-    return () => { alive.current = false; clearInterval(timer); window.removeEventListener('modeldesk-feishu-changed', onChanged); };
+    return () => { alive.current = false; window.removeEventListener('modeldesk-feishu-changed', onChanged); };
   }, [reload]);
+  useAdaptivePoll(pollFeishu, {
+    enabled: !REMOTE_CLIENT,
+    immediate: false,
+    active: feishuConnecting || busy,
+    activeMs: 5000,
+    idleMs: 55000,
+  });
   const perform = async (action) => {
     if (busy) return;
     setBusy(true); setError(''); setNotice('');

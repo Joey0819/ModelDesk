@@ -3,39 +3,24 @@
 These are explicit preferences, never model-written permissions. Existing task
 receipts keep their original snapshot after edits, archive, or project changes.
 """
-import copy
 import hashlib
 import json
 
 from fastapi import HTTPException
 
-MAX_PINNED_CHARACTERS = 8000
+from . import platform_store
+from .platform_store import MAX_PINNED_CHARACTERS, memory_version, validate_pinned_budget
 
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def memory_version(item):
-    value = {key: copy.deepcopy(item.get(key)) for key in (
-        "revision", "updated_at", "name", "content", "project_id", "scope", "memory_type", "pinned", "archived")}
-    value["revision"] = item.get("revision", 1)
-    return value
-
-
-def validate_pinned_budget(records, candidate):
-    active = [item for key, item in records.items() if key != candidate["id"]] + [candidate]
-    active = [item for item in active if item.get("project_id") == candidate.get("project_id")
-              and item.get("pinned") and not item.get("archived")]
-    if len(active) > 20 or sum(len(item["content"]) + len(item["name"]) for item in active) > MAX_PINNED_CHARACTERS:
-        raise HTTPException(422, "固定项目记忆最多 20 条、合计 8000 字符；请精简或取消固定，平台不会截断要求")
-
-
 def capture(project_id, store=None):
     if not project_id:
         return None
     if store is None:
-        from .platform_store import store
+        store = platform_store.store
     with store.lock:
         items = store.list("memories", project_id=project_id, scope="project")
         entries = [{**memory_version(item), "id": item["id"], "content_sha256": hashlib.sha256(item["content"].encode()).hexdigest()}

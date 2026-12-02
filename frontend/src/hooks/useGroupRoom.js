@@ -3,6 +3,7 @@ import { groupApi } from '../group-api';
 import { workbenchApi } from '../api';
 import { applyEvent } from '../workbench-state';
 import { createGroupSubmission, groupActive, groupSubmissionKey, mergeRoomJobs, readGroupSubmission } from '../group-state';
+import { useAdaptivePoll } from './useAdaptivePoll';
 
 /** A room owns its history. Engine jobs remain the source of truth for execution. */
 export default function useGroupRoom(projectId, roomId, initialJob = null) {
@@ -54,7 +55,11 @@ export default function useGroupRoom(projectId, roomId, initialJob = null) {
     } catch (failure) { if (alive.current) setError(failure.message); }
     finally { if (alive.current) setLoading(false); }
   }, [roomId, projectId]);
-  useEffect(() => { refresh(); const timer = setInterval(refresh, activeId ? 4000 : 12000); return () => clearInterval(timer); }, [refresh, activeId]);
+  useAdaptivePoll(refresh, {
+    active: Boolean(activeId || submission),
+    activeMs: 4000,
+    idleMs: 60000,
+  });
   useEffect(() => {
     const continued = (event) => {
       if (event.detail?.roomId === roomId && (event.detail?.projectId || null) === (projectId || null)) refresh();

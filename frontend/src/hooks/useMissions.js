@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { harnessApi } from '../harness-api';
-import { scopedMissions } from '../mission-state';
+import { missionActive, scopedMissions } from '../mission-state';
 import { pollMission } from '../mission-polling';
+import { useAdaptivePoll } from './useAdaptivePoll';
 
 /** Keep parent-run polling separate from engine chat streams and project drafts. */
 export default function useMissions(projectId, initialId) {
@@ -22,7 +23,8 @@ export default function useMissions(projectId, initialId) {
     } catch (failure) { if (alive.current) setError(failure.message); }
     finally { if (alive.current) setLoading(false); }
   }, [projectId]);
-  useEffect(() => { refresh(); const timer = setInterval(refresh, 10000); return () => clearInterval(timer); }, [refresh]);
+  const hasActiveRun = missionActive(run) || runs.some(missionActive);
+  useAdaptivePoll(refresh, { active: hasActiveRun, activeMs: 5000, idleMs: 60000 });
   useEffect(() => {
     if (!runId) return;
     return pollMission({ runId, projectId, getRun: harnessApi.get, generation: request.current, currentGeneration: () => request.current,

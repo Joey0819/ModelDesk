@@ -4,6 +4,42 @@ import { projectDraftKey, projectSessionKey } from './project-context.js';
 export const SESSION_KEY = 'modeldesk.sessions.v1';
 export const DRAFT_KEY = 'modeldesk.conversation-drafts.v1';
 export const WORKSPACE_KEY = 'modeldesk.conversation-workspaces.v1';
+export const UI_PREFS_KEY = 'modeldesk.ui.v1';
+
+export function readUiPrefs(storage = globalThis.localStorage) {
+  try {
+    const value = JSON.parse(storage?.getItem?.(UI_PREFS_KEY) || '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeUiPref(key, value, storage = globalThis.localStorage) {
+  try {
+    const current = readUiPrefs(storage);
+    if (value === undefined) delete current[key];
+    else current[key] = value;
+    storage?.setItem?.(UI_PREFS_KEY, JSON.stringify(current));
+  } catch { /* Ignore storage quota or private-mode failures. */ }
+}
+
+export function readUiMapEntry(namespace, entryKey, storage = globalThis.localStorage) {
+  const bucket = readUiPrefs(storage)[namespace];
+  return bucket && typeof bucket === 'object' && !Array.isArray(bucket) ? bucket[entryKey] : undefined;
+}
+
+export function writeUiMapEntry(namespace, entryKey, value, storage = globalThis.localStorage) {
+  try {
+    const current = readUiPrefs(storage);
+    const existing = current[namespace];
+    const bucket = existing && typeof existing === 'object' && !Array.isArray(existing) ? { ...existing } : {};
+    if (value === undefined || value === null) delete bucket[entryKey];
+    else bucket[entryKey] = value;
+    current[namespace] = bucket;
+    storage?.setItem?.(UI_PREFS_KEY, JSON.stringify(current));
+  } catch { /* Ignore storage quota or private-mode failures. */ }
+}
 export function sessionFor(sessions, mode, projectId) {
   const scoped = sessions[projectSessionKey(projectId, mode)];
   const legacy = sessions[mode];

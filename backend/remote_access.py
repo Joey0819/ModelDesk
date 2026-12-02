@@ -70,6 +70,8 @@ class RemoteStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.executescript("""
+                PRAGMA journal_mode=WAL;
+                PRAGMA foreign_keys=ON;
                 CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS pairing (hash TEXT PRIMARY KEY, label TEXT NOT NULL, expires REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, hash TEXT UNIQUE NOT NULL,

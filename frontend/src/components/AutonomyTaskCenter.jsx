@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { autonomyApi } from '../autonomy-api';
 import { AUTONOMY_STATES, autonomyActive, autonomyCounts, autonomyUnread, scopedAutonomyTasks } from '../autonomy-state';
+import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import { Icon } from './WorkbenchResults';
 import { WorkerStatus } from './ReadinessPanel';
 import { machineShort } from '../machine';
@@ -57,14 +58,13 @@ export default function AutonomyTaskCenter({ projectId, projectName, onOpenTask,
   }, [projectId]);
   useEffect(() => {
     alive.current = true;
-    refresh();
-    const timer = setInterval(refresh, 5000);
     const changed = () => refresh();
     const openError = (event) => { setActionError(typeof event.detail === 'string' ? event.detail : '暂时无法打开通知对应的任务。'); dialog.current?.showModal(); };
     globalThis.addEventListener?.('modeldesk-autonomy-changed', changed);
     globalThis.addEventListener?.('modeldesk-autonomy-open-error', openError);
-    return () => { alive.current = false; clearInterval(timer); globalThis.removeEventListener?.('modeldesk-autonomy-changed', changed); globalThis.removeEventListener?.('modeldesk-autonomy-open-error', openError); };
+    return () => { alive.current = false; globalThis.removeEventListener?.('modeldesk-autonomy-changed', changed); globalThis.removeEventListener?.('modeldesk-autonomy-open-error', openError); };
   }, [refresh]);
+  useAdaptivePoll(refresh, { active: counts.active > 0, activeMs: 5000, idleMs: 60000 });
   const act = async (task, operation) => {
     if (busyId) return;
     setBusyId(task.id); setActionError('');

@@ -1209,6 +1209,10 @@ def room_summary(room_id, project_id):
     return result
 
 
+from . import groups as _groups
+_groups.register_feishu_summary_provider(room_summary)
+
+
 def local_admin(request: Request):
     from .remote_access import require_local
     require_local(request)

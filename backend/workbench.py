@@ -13,6 +13,7 @@ import os
 import re
 import signal
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from itertools import islice
@@ -41,11 +42,86 @@ PROJECT = Path(__file__).resolve().parents[1]
 TOOLS = PROJECT.parent / "llm-tools"
 GATEWAY = "http://127.0.0.1:8317/v1"
 TERMINAL = {"complete", "error", "cancelled", "interrupted"}
+TERMINAL_DELIVERY_STATUSES = frozenset({"complete", "partial", "blocked"})
+THROTTLED_EVENTS = frozenset({"delta", "log"})
+CHECKPOINT_MIN_INTERVAL_SECONDS = 1.5
+LIST_OMITTED_FIELDS = frozenset({
+    "events",
+    "result",
+    "attachment_manifest",
+    "history_attachment_manifest",
+    "context_references",
+    "task_context",
+    "task_brief",
+    "workflow",
+    "group_team_snapshot",
+    "context_history",
+    "project_memory",
+    "system_prompt",
+    "relay_prompt",
+    "source",
+    "roles",
+    "group_agent_sources",
+    "attachments",
+})
 router = APIRouter(prefix="/api/workbench", tags=["workbench"])
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def canonical_outcome_status(job):
+    """Project authoritative user-facing outcome while preserving runner lifecycle status."""
+    status = job.get("status") or "queued"
+    if status != "complete":
+        return status
+    result = job.get("result")
+    if not isinstance(result, dict):
+        return "complete"
+    delivery = result.get("delivery")
+    if isinstance(delivery, dict):
+        delivery_status = delivery.get("status")
+        validation = delivery.get("validation")
+        validation_status = validation.get("status") if isinstance(validation, dict) else None
+        if delivery_status == "blocked":
+            return "blocked"
+        if delivery_status == "partial" or validation_status in {"needs_revision", "unavailable"}:
+            return "partial"
+        if delivery_status in {"planning", "working", "assembling"}:
+            return "running"
+    if result.get("partial_failure") or result.get("partial"):
+        return "partial"
+    return "complete"
+
+
+def _delivery_status(job):
+    result = job.get("result")
+    if not isinstance(result, dict):
+        return None
+    delivery = result.get("delivery")
+    return delivery.get("status") if isinstance(delivery, dict) else None
+
+
+def _strip_internal_keys(value):
+    if isinstance(value, dict):
+        return {key: _strip_internal_keys(item) for key, item in value.items() if not str(key).startswith("_")}
+    if isinstance(value, list):
+        return [_strip_internal_keys(item) for item in value]
+    return value
+
+
+def public_job_summary(job):
+    """Return a wire-safe, bounded summary for GET /api/workbench/jobs."""
+    summary = {
+        key: _strip_internal_keys(value)
+        for key, value in job.items()
+        if not str(key).startswith("_") and key not in LIST_OMITTED_FIELDS
+    }
+    summary["schema_version"] = job.get("schema_version") or 1
+    summary["outcome_status"] = canonical_outcome_status(job)
+    summary["delivery_status"] = _delivery_status(job)
+    return summary
 
 
 def public_error(exc):
@@ -209,19 +285,45 @@ class JobManager:
         # Tests (and any other manager built on a scratch directory) must stay
         # isolated; otherwise suite runs leak fixture jobs onto the live board.
         self._todo_sync_enabled = Path(self.directory).resolve() == (PROJECT / "data/workbench").resolve()
+        # Transient per-job tracking; never persisted to checkpoints.
+        self._last_delivery_emit = {}
+        self._last_checkpoint_at = {}
+        self._checkpoint_min_interval = CHECKPOINT_MIN_INTERVAL_SECONDS
 
-    def save(self, job, *, sync_board=True):
-        from .execution_store import save_checkpoint
-        save_checkpoint(self.directory, job["id"], job)
+    def _should_flush_checkpoint(self, event_type, data):
+        if event_type in THROTTLED_EVENTS:
+            return False
+        if event_type == "delivery":
+            delivery = data.get("delivery")
+            delivery_status = delivery.get("status") if isinstance(delivery, dict) else None
+            return delivery_status in TERMINAL_DELIVERY_STATUSES
+        return True
+
+    def save(self, job, *, sync_board=True, force=True):
+        job.setdefault("schema_version", 1)
+        job["outcome_status"] = canonical_outcome_status(job)
+        job_id = job["id"]
+        now_mono = time.monotonic()
+        last_saved = self._last_checkpoint_at.get(job_id)
+        should_write = force or last_saved is None or (now_mono - last_saved) >= self._checkpoint_min_interval
+        if should_write:
+            from .execution_store import save_checkpoint
+            payload = (
+                {key: value for key, value in job.items() if key != "_last_delivery_emit"}
+                if "_last_delivery_emit" in job
+                else job
+            )
+            save_checkpoint(self.directory, job_id, payload)
+            self._last_checkpoint_at[job_id] = now_mono
         if not sync_board or not self._todo_sync_enabled:
             return
         try:
             from .todo_sync import workbench_card, workbench_card_state
             card = workbench_card(job, *workbench_card_state(job))
             with self._todo_lock:
-                self._sync_to_todo(job["id"], card)
+                self._sync_to_todo(job_id, card)
         except Exception:
-            logging.getLogger(__name__).exception("workbench: todo sync failed for job %s", job["id"])
+            logging.getLogger(__name__).exception("workbench: todo sync failed for job %s", job_id)
 
     def _sync_to_todo(self, job_id, card):
         from .todo_sync import sync_task
@@ -248,12 +350,17 @@ class JobManager:
         with self._todo_lock:
             self._todo_synced.clear()
             self._todo_pending.clear()
+        self._last_delivery_emit.clear()
+        self._last_checkpoint_at.clear()
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         for path in self.directory.glob("*.json"):
             try:
                 job = json.loads(path.read_text())
                 if str(uuid.UUID(job["id"])) != path.stem:
                     continue
+                job.pop("_last_delivery_emit", None)
+                job.setdefault("schema_version", 1)
+                job["outcome_status"] = canonical_outcome_status(job)
                 self.jobs[job["id"]] = job
                 self.wakeups[job["id"]] = asyncio.Event()
                 if job["status"] not in TERMINAL:
@@ -302,8 +409,14 @@ class JobManager:
         event = {"type": event_type, "job_id": job["id"], "seq": len(job["events"]) + 1, "created_at": now(), **data}
         job["events"].append(event)
         job["updated_at"] = event["created_at"]
-        self.save(job, sync_board=sync_board)
-        self.wakeups[job["id"]].set()
+        force_save = self._should_flush_checkpoint(event_type, data)
+        self.save(job, sync_board=sync_board, force=force_save)
+        if event_type in TERMINAL:
+            self._last_delivery_emit.pop(job["id"], None)
+            self._last_checkpoint_at.pop(job["id"], None)
+        wakeup = self.wakeups.get(job["id"])
+        if wakeup is not None:
+            wakeup.set()
 
     def get(self, job_id):
         if job_id not in self.jobs:
@@ -320,6 +433,7 @@ class JobManager:
             raise HTTPException(409, "任务标识已存在，不能重复执行")
         timestamp = now()
         job = {
+            "schema_version": 1,
             "id": job_id,
             "conversation_id": request.conversation_id or str(uuid.uuid4()),
             "mode": request.mode,
@@ -328,6 +442,7 @@ class JobManager:
             "chairman": request.chairman or request.models[0],
             "rounds": request.rounds,
             "status": "queued",
+            "outcome_status": "queued",
             "created_at": timestamp,
             "updated_at": timestamp,
             "result": None,
@@ -1233,13 +1348,17 @@ async def list_jobs(project_id: str | None = None):
     jobs = sorted(manager.jobs.values(), key=lambda job: job["created_at"], reverse=True)
     if project_id:
         jobs = [job for job in jobs if job.get("project_id") == project_id]
-    return [{key: value for key, value in job.items() if key not in {"events", "result"}} for job in jobs[:100]]
+    return [public_job_summary(job) for job in jobs[:100]]
 
 
 @router.get("/jobs/{job_id}")
 async def get_job(job_id: str):
     from .report_content import add_report_preview
-    return add_report_preview(copy.deepcopy(manager.get(job_id)))
+    projected = _strip_internal_keys(copy.deepcopy(manager.get(job_id)))
+    projected.setdefault("schema_version", 1)
+    projected["outcome_status"] = canonical_outcome_status(projected)
+    projected["delivery_status"] = _delivery_status(projected)
+    return add_report_preview(projected)
 
 
 @router.get("/jobs/{job_id}/attachments/{asset_id}/content")

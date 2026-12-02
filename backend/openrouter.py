@@ -7,9 +7,21 @@ from typing import List, Dict, Any, Optional
 from urllib.parse import urlsplit
 from .config import OPENROUTER_API_KEY, OPENROUTER_API_URL
 from .vision import public_text
-from .model_connections import request_options
 
 _clock = time.monotonic
+
+
+def _default_request_options(payload, default_url, default_headers=None):
+    return {"url": default_url, "headers": default_headers or {}, "json": payload}
+
+
+_request_options_resolver = _default_request_options
+
+
+def register_request_options_resolver(resolver):
+    """Register the provider-connection request resolver."""
+    global _request_options_resolver
+    _request_options_resolver = resolver
 
 
 async def query_model(
@@ -58,7 +70,7 @@ async def query_model(
             # Remote configurations retain their existing proxy behavior.
             async with asyncio.timeout(remaining):
                 async with httpx.AsyncClient(timeout=httpx.Timeout(remaining, connect=min(5, remaining)), trust_env=not local, follow_redirects=False) as client:
-                    response = await client.post(**request_options(payload, OPENROUTER_API_URL, headers))
+                    response = await client.post(**_request_options_resolver(payload, OPENROUTER_API_URL, headers))
                 response.raise_for_status()
                 data = response.json()
                 if data.get("error"):

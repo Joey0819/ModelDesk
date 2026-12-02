@@ -3,6 +3,7 @@ import { workbenchApi } from '../api';
 import { REMOTE_CLIENT } from '../api-base';
 import { DOCUMENT_FORMATS } from '../document-export';
 import { groupApi } from '../group-api';
+import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import { newGroupRequestId } from '../group-state';
 import {
   ROUTINE_BOARD_STATUSES,
@@ -472,18 +473,22 @@ export default function GroupRoutines({ room, composerDraft, onDismiss, onOpenJo
     }
   }, [belongsToRoom, draftKey, pendingKey, projectId, roomId]);
 
+  const hasActiveRoutineRun = Boolean(
+    draft?.requestId
+    || Object.values(runReceipts).some(Boolean)
+    || (routines || []).some((routine) => routine.recent_runs?.some((run) => ['queued', 'running', 'retry_wait'].includes(run.state || run.status))),
+  );
+
   useEffect(() => {
     const readState = read.current;
     alive.current = true;
-    void refresh();
-    const timer = setInterval(refresh, 4500);
     return () => {
       alive.current = false;
       readState.sequence += 1;
       readState.busy = false;
-      clearInterval(timer);
     };
   }, [refresh]);
+  useAdaptivePoll(refresh, { active: hasActiveRoutineRun, activeMs: 4500, idleMs: 55000 });
 
   const mutate = async (action, operation) => {
     if (mutating.current) return false;

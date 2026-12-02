@@ -25,6 +25,8 @@ router = APIRouter(prefix="/api/todo", tags=["todo"])
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data" / "todo"
 BOARD_FILE = DATA_DIR / "board.json"
+GROUP_TASKS_DIR = ROOT / "data" / "group-tasks"
+MUSE_TASKS_DIR = ROOT / "data" / "muse"
 SCHEMA_VERSION = 2
 MAX_ACTIVE_TASKS = 2000
 VALID_EXTERNAL_PLATFORMS = {"workbench", "group", "feishu", "fleet", "muse"}
@@ -485,7 +487,50 @@ def archive_external_task(external_source: dict) -> Optional[dict]:
         return target
 
 
-def repair_workbench_delivery_cards(jobs: dict) -> None:
+def _read_child_record(directory: Path, task_id: str | None) -> dict | None:
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    try:
+        checked = str(uuid.UUID(task_id))
+    except ValueError:
+        return None
+    if directory.is_symlink():
+        return None
+    path = directory / f"{checked}.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        return record if isinstance(record, dict) else None
+    except (ValueError, OSError):
+        return None
+
+
+def _lookup_child_record(
+    platform: str,
+    task_id: str | None,
+    group_records: dict | None,
+    muse_records: dict | None,
+) -> dict | None:
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    if platform == "group":
+        if group_records is not None:
+            return group_records.get(task_id)
+        return _read_child_record(GROUP_TASKS_DIR, task_id)
+    if platform == "muse":
+        if muse_records is not None:
+            return muse_records.get(task_id)
+        return _read_child_record(MUSE_TASKS_DIR, task_id)
+    return None
+
+
+def repair_workbench_delivery_cards(
+    jobs: dict,
+    *,
+    group_records: dict | None = None,
+    muse_records: dict | None = None,
+) -> None:
     """Correct older cards from the source records recovered at startup."""
     from .result_refs import card_result_ref, workbench_result_ref
     from .todo_sync import STATUS_MAP, workbench_card_state, workbench_source_active
@@ -495,7 +540,17 @@ def repair_workbench_delivery_cards(jobs: dict) -> None:
         tasks = copy.deepcopy(data["tasks"])
         for task in tasks:
             source = task.get("external_source") or {}
-            if source.get("platform") != "workbench":
+            platform = source.get("platform")
+            if platform in {"group", "muse"}:
+                if not task.get("archived") or task.get("source_active"):
+                    record = _lookup_child_record(platform, source.get("task_id"), group_records, muse_records)
+                    parent_job_id = record.get("parent_job_id") if isinstance(record, dict) else None
+                    result_ref = task.get("result_ref")
+                    source_run_id = result_ref.get("source_run_id") if isinstance(result_ref, dict) else None
+                    if parent_job_id and (parent_job_id in jobs or (platform == "group" and source_run_id in jobs)):
+                        task.update(archived=True, source_active=False, updated_at=_now_iso())
+                continue
+            if platform != "workbench":
                 continue
             job = jobs.get(source.get("task_id"))
             if job is None:

@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { API_BASE, apiFetch } from '../api-base';
+import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import { taskAnswer, taskInputs } from '../mcp-task-state';
 import './McpTaskControls.css';
 
@@ -40,17 +41,16 @@ export default function McpTaskControls({ step }) {
   const [receipt, setReceipt] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  useEffect(() => {
-    let live = true;
-    async function refresh() {
-      try { const value = await taskRequest(step.task_id); if (live) setReceipt(value); }
-      catch (failure) { if (live) setError(failure.message); }
-    }
-    refresh(); const timer = setInterval(refresh,5000);
-    return () => { live = false; clearInterval(timer); };
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const refresh = useCallback(async () => {
+    try { const value = await taskRequest(step.task_id); if (alive.current) setReceipt(value); }
+    catch (failure) { if (alive.current) setError(failure.message); }
   }, [step.task_id]);
   const observation = receipt?.task_observation || step.task_observation;
   const task = observation?.remote_task;
+  const active = Boolean(!task || ['working', 'input_required'].includes(task.status));
+  useAdaptivePoll(refresh, { active, activeMs: 5000, idleMs: 60000 });
   async function act(body) {
     setBusy(true); setError('');
     try { setReceipt(await taskRequest(step.task_id, body)); }
@@ -58,14 +58,14 @@ export default function McpTaskControls({ step }) {
     finally { setBusy(false); }
   }
   if (!task) return error ? <p role="alert">{error}</p> : null;
-  const active = ['working','input_required'].includes(task.status);
+  const activeTask = ['working', 'input_required'].includes(task.status);
   return <section className="mcp-task-controls" aria-label="外部 Agent 任务进度">
     <header><strong>{{working:'远端执行中',input_required:'等待你的答复',completed:'远端已结束',failed:'远端失败',cancelled:'远端已取消'}[task.status] || task.status}</strong><small>已派发 {receipt?.dispatch_count ?? 1} 次</small></header>
     {task.statusMessage && <p>{task.statusMessage}</p>}
     <small>原任务 {task.taskId} · {observation.last_observed_at ? `最后查询 ${new Date(observation.last_observed_at).toLocaleTimeString()}` : '等待首次查询'}</small>
     {observation.observation_error && <p>{observation.observation_error}</p>}
     {task.status === 'input_required' && Object.entries(task.inputRequests || {}).map(([key,request]) => <TaskInput key={`${key}-${task.input_request_hashes?.[key]}`} entryKey={key} request={request} hash={task.input_request_hashes?.[key]} sent={observation.input_responses?.[key]} busy={busy} act={act} />)}
-    {active && <div className="mcp-task-actions">{observation.cancel_requested ? <p>取消请求已发出，仍需以远端实际状态为准。</p> : <button type="button" disabled={busy} onClick={() => act({action:'cancel_task'})}>请求远端取消</button>}</div>}
+    {activeTask && <div className="mcp-task-actions">{observation.cancel_requested ? <p>取消请求已发出，仍需以远端实际状态为准。</p> : <button type="button" disabled={busy} onClick={() => act({action:'cancel_task'})}>请求远端取消</button>}</div>}
     {error && <p role="alert">{error}</p>}
   </section>;
 }

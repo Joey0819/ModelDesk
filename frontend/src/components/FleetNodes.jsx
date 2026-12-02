@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { REMOTE_CLIENT } from '../api-base';
 import { fleetApi } from '../fleet-api';
+import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import {
   STATUS_LABELS, PLATFORM_LABELS, fleetSummary, nodeStatus, relativeTime,
   formatPercent, formatLoad, barPercent, topologyPositions,
@@ -88,15 +89,21 @@ export default function FleetNodes() {
     }
   }, []);
 
+  const pollFleet = useCallback(() => {
+    reload();
+    setNowMs(Date.now());
+  }, [reload]);
+
   useEffect(() => {
     alive.current = true;
-    // The remote gateway blocks /api/fleet, so polling from a paired phone only
-    // burns mobile traffic on guaranteed 403s.
-    if (REMOTE_CLIENT) return () => { alive.current = false; };
-    reload();
-    const poll = setInterval(() => { reload(); setNowMs(Date.now()); }, POLL_MS);
-    return () => { alive.current = false; clearInterval(poll); };
-  }, [reload]);
+    return () => { alive.current = false; };
+  }, []);
+  useAdaptivePoll(pollFleet, {
+    enabled: !REMOTE_CLIENT,
+    active: nodes.length > 0,
+    activeMs: POLL_MS,
+    idleMs: 60000,
+  });
 
   useEffect(() => {
     if (REMOTE_CLIENT || nodes.length === 0) return undefined;

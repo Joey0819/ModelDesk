@@ -446,14 +446,17 @@ class RoutineStore:
                         os.fchmod(descriptor, 0o600)
                     finally:
                         os.close(descriptor)
-                    with closing(sqlite3.connect(self.path)) as database:
+                    with closing(sqlite3.connect(self.path, timeout=10)) as database:
                         database.row_factory = sqlite3.Row
+                        database.execute("PRAGMA journal_mode=WAL")
+                        database.execute("PRAGMA foreign_keys=ON")
                         database.executescript(SCHEMA)
                         self._migrate(database)
                         database.commit()
                     self._initialized = True
-        database = sqlite3.connect(self.path)
+        database = sqlite3.connect(self.path, timeout=10)
         database.row_factory = sqlite3.Row
+        database.execute("PRAGMA foreign_keys=ON")
         try:
             if write:
                 database.execute("BEGIN IMMEDIATE")

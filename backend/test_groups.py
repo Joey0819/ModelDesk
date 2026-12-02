@@ -1234,6 +1234,30 @@ class GroupRoomTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException):
             groups.muse_reference(job, 23900)
 
+    async def test_text_only_antigravity_member_rejected_upfront_for_media_or_tools(self):
+        default = antigravity_catalog.DEFAULT_ID
+        room = await self.native_room(peer_model=default, coordinator=default)
+        with patch.object(antigravity_catalog, "native_catalog", return_value=[{"id": default, "installed": True}]), \
+             patch.object(antigravity_agent, "run_antigravity_agent", AsyncMock()) as run:
+            media_resp = await self.client.post(
+                f"/api/groups/{room['id']}/messages",
+                params=self.params(room),
+                headers={"Origin": "http://localhost:5173"},
+                json={"prompt": "写图文文章", "delivery_mode": "auto", "output_format": "illustrated"},
+            )
+            self.assertEqual(media_resp.status_code, 422, media_resp.text)
+            self.assertIn("纯文本", media_resp.json()["detail"])
+
+            tool_resp = await self.client.post(
+                f"/api/groups/{room['id']}/messages",
+                params=self.params(room),
+                json={"prompt": "联网检索", "delivery_mode": "discussion", "recipient_member_ids": ["writer"], "tools": ["web_search"]},
+            )
+            self.assertEqual(tool_resp.status_code, 422, tool_resp.text)
+            self.assertIn("工具", tool_resp.json()["detail"])
+        run.assert_not_awaited()
+        self.assertEqual(self.jobs.jobs, {})
+
 
 if __name__ == "__main__":
     unittest.main()

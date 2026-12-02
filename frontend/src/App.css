@@ -107,7 +107,8 @@
 .job-status { display: flex; gap: 5px; align-items: center; font-size: 9px; background: #eff2f7; color: #8090a2; padding: 2px 7px; border-radius: 4px; }
 .status-completed, .status-complete { color: #20806d; }
 .status-running, .status-queued { color: #4658c8; }
-.status-failed, .status-error { color: #b55c54; }
+.status-partial { color: #a6631b; }
+.status-blocked, .status-failed, .status-error { color: #b55c54; }
 .prompt-text { padding-bottom: 23px; border-bottom: 1px solid #e5e9f1; margin-bottom: 23px; }
 .prompt-text .markdown { font-size: 14px; font-weight: 450; color: #425067; }
 .comparison-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }

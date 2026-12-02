@@ -401,5 +401,160 @@ class TestR4RuleTable(unittest.TestCase):
         self.assertEqual(len(viols), 0, f"Matching table should pass, got: {viols}")
 
 
+class TestR5BackendScc(unittest.TestCase):
+    """R5: full-AST (including function-local lazy imports) Tarjan SCC ratchet."""
+
+    def test_function_local_lazy_import_cycle_fails_ratchet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "backend"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text("")
+            (pkg / "a.py").write_text("def f():\n    from .b import g\n    return g()\n")
+            (pkg / "b.py").write_text("def g():\n    from .c import h\n    return h()\n")
+            (pkg / "c.py").write_text("def h():\n    from .a import f\n    return f()\n")
+            with patch.object(lint_rules, "REPO_ROOT", root):
+                viols = lint_rules.check_r5(max_scc_all=2, max_scc_top=2)
+        self.assertEqual(len(viols), 2, f"Expected both all and top-level SCC violations, got: {viols}")
+        self.assertTrue(all(v.startswith("R5 ") and "3 个模块" in v for v in viols))
+
+    def test_acyclic_modules_pass_ratchet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "backend"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text("")
+            (pkg / "leaf.py").write_text("VALUE = 1\n")
+            (pkg / "mid.py").write_text("from .leaf import VALUE\n")
+            (pkg / "top.py").write_text("def run():\n    from .mid import VALUE\n    return VALUE\n")
+            with patch.object(lint_rules, "REPO_ROOT", root):
+                viols = lint_rules.check_r5(max_scc_all=2, max_scc_top=2)
+        self.assertEqual(viols, [])
+
+    def test_real_backend_passes_reduced_ratchet(self):
+        all_max, _ = lint_rules._backend_import_sccs(include_subdirs=True)
+        top_max, _ = lint_rules._backend_import_sccs(include_subdirs=False)
+        self.assertLess(lint_rules.R5_MAX_SCC_ALL, 56)
+        self.assertLessEqual(all_max, lint_rules.R5_MAX_SCC_ALL)
+        self.assertLessEqual(top_max, lint_rules.R5_MAX_SCC_TOP)
+        self.assertEqual(lint_rules.check_r5(), [])
+
+
+class TestR6StorageAndDto(unittest.TestCase):
+    """R6: atomic JSON persistence in backend/*.py and '_'-key filtering in workbench.list_jobs."""
+
+    def test_bare_json_dump_open_write_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "backend"
+            pkg.mkdir()
+            (pkg / "unsafe.py").write_text(textwrap.dedent("""\
+                import json
+                from pathlib import Path
+
+                def write_inline(path, data):
+                    json.dump(data, open(path, "w"))
+
+                def write_ctx(path, data):
+                    with open(path, "w", encoding="utf-8") as handle:
+                        json.dump(data, handle)
+
+                def write_path_open(path, data):
+                    with Path(path).open("w") as handle:
+                        json.dump(data, handle)
+            """))
+            with patch.object(lint_rules, "REPO_ROOT", root):
+                viols = lint_rules.check_r6()
+        self.assertEqual(len(viols), 3, f"Expected all 3 bare json.dump writes flagged, got: {viols}")
+        self.assertTrue(all("backend/unsafe.py:" in v for v in viols))
+
+    def test_legacy_storage_py_exempt_and_atomic_write_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "backend"
+            pkg.mkdir()
+            (pkg / "storage.py").write_text(textwrap.dedent("""\
+                import json
+                def save(path, data):
+                    with open(path, "w") as f:
+                        json.dump(data, f)
+            """))
+            (pkg / "safe_store.py").write_text(textwrap.dedent("""\
+                import json, os, tempfile
+                def save_fd(path, data):
+                    fd, tmp_name = tempfile.mkstemp(dir=".")
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(data, f)
+                    os.replace(tmp_name, path)
+                def save_named(data):
+                    with tempfile.NamedTemporaryFile(mode="w", delete=False) as f:
+                        json.dump(data, f)
+            """))
+            with patch.object(lint_rules, "REPO_ROOT", root):
+                viols = lint_rules.check_r6()
+        self.assertEqual(viols, [])
+
+    def test_pre_fix_list_jobs_leaking_underscore_keys_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "backend"
+            pkg.mkdir()
+            (pkg / "workbench.py").write_text(textwrap.dedent("""\
+                async def list_jobs(project_id=None):
+                    jobs = []
+                    return [{k: v for k, v in job.items() if k not in {"events", "result"}} for job in jobs]
+            """))
+            with patch.object(lint_rules, "REPO_ROOT", root):
+                viols = lint_rules.check_r6()
+        self.assertEqual(len(viols), 1, f"Pre-fix list_jobs must be caught, got: {viols}")
+        self.assertIn("list_jobs()", viols[0])
+
+    def test_list_jobs_filtering_underscore_keys_or_public_job_summary_passes(self):
+        samples = [
+            textwrap.dedent("""\
+                async def list_jobs(project_id=None):
+                    jobs = []
+                    return [{k: v for k, v in job.items() if not k.startswith("_")} for job in jobs]
+            """),
+            textwrap.dedent("""\
+                async def list_jobs(project_id=None):
+                    jobs = []
+                    return [public_job_summary(job) for job in jobs]
+            """),
+            textwrap.dedent("""\
+                def _strip(value):
+                    return {k: v for k, v in value.items() if not str(k).startswith("_")}
+                def public_job_summary(job):
+                    return _strip(job)
+                async def list_jobs(project_id=None):
+                    return [public_job_summary(job) for job in []]
+            """),
+        ]
+        for idx, code in enumerate(samples):
+            with self.subTest(sample=idx), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pkg = root / "backend"
+                pkg.mkdir()
+                (pkg / "workbench.py").write_text(code)
+                with patch.object(lint_rules, "REPO_ROOT", root):
+                    viols = lint_rules.check_r6()
+                self.assertEqual(viols, [], f"Sample {idx} should pass R6, got: {viols}")
+
+        # A local public_job_summary that forgets to filter '_'-keys must still be caught.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "backend"
+            pkg.mkdir()
+            (pkg / "workbench.py").write_text(textwrap.dedent("""\
+                def public_job_summary(job):
+                    return {k: v for k, v in job.items() if k != "events"}
+                async def list_jobs(project_id=None):
+                    return [public_job_summary(job) for job in []]
+            """))
+            with patch.object(lint_rules, "REPO_ROOT", root):
+                viols = lint_rules.check_r6()
+        self.assertEqual(len(viols), 1, f"Broken local public_job_summary must be caught, got: {viols}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -296,6 +296,10 @@ def request_options(payload, default_url=SUBSCRIPTION_URL, default_headers=None)
     return {"url": base_url + "/chat/completions", "headers": headers, "json": body}
 
 
+from . import openrouter as _openrouter
+_openrouter.register_request_options_resolver(request_options)
+
+
 def safe_failure(error):
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code

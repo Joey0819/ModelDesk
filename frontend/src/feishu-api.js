@@ -6,7 +6,7 @@ async function request(path = '', method = 'GET', body, options = {}) {
     response = await apiFetch(`${API_BASE}/api${path}`, {
       method,
       signal: options.signal,
-      ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+      ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json', ...options.headers }, body: JSON.stringify(body) }),
     });
   } catch (error) {
     if (error?.name === 'AbortError') throw error;
@@ -16,15 +16,19 @@ async function request(path = '', method = 'GET', body, options = {}) {
     let detail;
     try { detail = (await response.json()).detail; } catch { /* Preserve the failure. */ }
     if (Array.isArray(detail)) detail = detail.map((item) => item.msg).join('；');
-    const error = new Error(typeof detail === 'string' ? detail : `飞书请求失败（${response.status}）`);
+    const error = new Error(typeof detail === 'string' ? detail : detail?.message || `飞书请求失败（${response.status}）`);
     error.status = response.status;
+    error.code = detail?.code;
     throw error;
   }
   return response.json();
 }
 export const feishuApi = {
   get: () => request('/feishu'),
-  save: (body) => request('/feishu', 'PUT', body),
+  save: async (body, revision) => {
+    if (!revision) throw new Error('当前服务未提供飞书设置版本。请更新服务后重新打开设置。');
+    return request('/feishu', 'PUT', body, { headers: { 'X-ModelDesk-Feishu-Revision': revision } });
+  },
   test: () => request('/feishu/test', 'POST'),
   chats: (pageToken) => request(`/feishu/chats${pageToken ? `?page_token=${encodeURIComponent(pageToken)}` : ''}`),
   rooms: () => request('/feishu/rooms'),

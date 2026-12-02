@@ -75,6 +75,51 @@ class FeishuTests(unittest.IsolatedAsyncioTestCase):
         identifier = self.store.ingest(self.event(**changes))
         return next(row for row in self.store.events() if row["id"] == identifier)
 
+    async def test_global_config_requires_the_version_of_the_edited_snapshot(self):
+        api = FastAPI()
+        api.include_router(feishu.router)
+        store = FeishuStore(self.root / "new-install")
+        controller = feishu.FeishuController(store, self.jobs)
+        revision_header = "X-ModelDesk-Feishu-Revision"
+        with patch.object(feishu, "store", store), patch.object(feishu, "controller", controller), \
+             patch("backend.projects.store.get", return_value={"id": self.project_id}), \
+             patch.object(controller, "restart_worker", AsyncMock()) as restart:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://127.0.0.1:8001",
+                                         headers={"Origin": "http://localhost:5173"}) as client:
+                first = (await client.get("/api/feishu")).json()["config"]["edit_revision"]
+                body = {"enabled": True, "app_id": "cli_test", "app_secret": "fixture-secret", "bindings": [self.binding]}
+                self.assertEqual((await client.put("/api/feishu", json=body)).status_code, 428)
+                self.assertFalse((store.directory / "config.json").exists())
+                created = await client.put("/api/feishu", json=body, headers={revision_header: first})
+                self.assertEqual(created.status_code, 200)
+                base = created.json()["config"]["edit_revision"]
+                self.assertNotIn("fixture-secret", created.text)
+                del body["app_secret"]
+                unchanged = await client.put("/api/feishu", json=body, headers={revision_header: base})
+                self.assertEqual(unchanged.json()["config"]["edit_revision"], base)
+
+                epoch = store.config()["revision"]
+                grant = await client.put(f"/api/feishu/rooms/{self.room_id}/binding/oc_one/allow-all-groups",
+                                         json={"project_id": self.project_id})
+                self.assertEqual(grant.status_code, 200)
+                self.assertEqual(store.config()["revision"], epoch)
+                path = store.directory / "config.json"
+                before = path.read_bytes()
+                restart.reset_mock()
+                stale = await client.put("/api/feishu", json=body, headers={revision_header: base})
+                self.assertEqual((stale.status_code, stale.json()["detail"]["code"]), (409, "feishu_stale_config"))
+                self.assertEqual(path.read_bytes(), before)
+                restart.assert_not_awaited()
+
+                fresh = (await client.get("/api/feishu")).json()["config"]
+                self.assertNotEqual(fresh["edit_revision"], base)
+                body["bindings"] = [dict(fresh["bindings"][0], name="edited")]
+                saved = await client.put("/api/feishu", json=body, headers={revision_header: fresh["edit_revision"]})
+                self.assertEqual(saved.status_code, 200)
+                self.assertTrue(store.config()["bindings"][0]["allow_all_groups"])
+                self.assertEqual(store.config()["bindings"][0]["name"], "edited")
+                restart.assert_awaited_once()
+
     async def submit(self, room, request, project, **kwargs):
         record = next(row for row in self.store.events() if row["job_id"] == kwargs["job_id"])
         self.assertEqual(record["state"], "dispatching")  # persisted BEFORE any dispatch
@@ -504,7 +549,10 @@ class FeishuTests(unittest.IsolatedAsyncioTestCase):
             ticking = asyncio.create_task(self.controller.tick())
             try:
                 self.assertTrue(await asyncio.to_thread(started.wait, 2))
-                response = await asyncio.wait_for(feishu.configure(ConfigInput(enabled=False, app_id="cli_test", bindings=[self.binding])), 1)
+                response = await asyncio.wait_for(feishu.configure(
+                    ConfigInput(enabled=False, app_id="cli_test", bindings=[self.binding]),
+                    self.store.public_config()["edit_revision"],
+                ), 1)
                 self.assertFalse(response["config"]["enabled"])
             finally:
                 release.set()

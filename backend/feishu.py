@@ -8,9 +8,10 @@ import sqlite3
 import sys
 import uuid
 from collections import defaultdict
+from typing import Annotated
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .feishu_sdk import FeishuAPIError, FeishuSDK, safe_error
@@ -1226,12 +1227,14 @@ async def get_config():
 
 
 @router.put("")
-async def configure(body: ConfigInput):
+async def configure(body: ConfigInput, expected_revision: Annotated[str | None, Header(alias="X-ModelDesk-Feishu-Revision")] = None):
+    if not expected_revision:
+        raise HTTPException(428, "请先读取飞书设置，并在保存时提交 config.edit_revision。")
     # Configuration revocation must not queue behind a whole outbound batch.
     # The next operation and the final job-admission check read this revision;
     # an already dispatched HTTP request may still finish, but is not repeated.
     async with controller.config_lock:
-        store.save_config(body)
+        store.save_config(body, expected_revision=expected_revision)
         try:
             await controller.restart_worker()
         except Exception:

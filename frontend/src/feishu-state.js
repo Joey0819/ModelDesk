@@ -17,11 +17,57 @@ export function feishuBinding(value = {}) {
 /** Only whitelisted public fields enter the draft; saved credentials never return to inputs. */
 export function feishuDraft(config = {}) {
   return {
+    edit_revision: config.edit_revision || '',
     enabled: config.enabled === true, app_id: typeof config.app_id === 'string' ? config.app_id : '', app_secret: '',
     original_app_id: typeof config.app_id === 'string' ? config.app_id : '', has_app_secret: config.has_app_secret === true,
     owner_sender_ids: feishuOwnerIds(config.owner_sender_ids),
     bindings: Array.isArray(config.bindings) ? config.bindings.map(feishuBinding) : [],
   };
+}
+// Reapply only the user's edits. Treat a binding's destination and permissions
+// as one unit so a concurrent move cannot grant its old permissions to a new room.
+export function rebaseFeishuDraft(base, draft, latest) {
+  if (base.app_id !== latest.app_id || draft.app_id.trim() !== base.app_id) {
+    return { draft: latest, conflicts: ['机器人 App ID'], changedBot: true };
+  }
+  const conflicts = [];
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  function choose(label, original, mine, saved) {
+    if (same(mine, original) || same(mine, saved)) return saved;
+    if (same(saved, original)) return mine;
+    conflicts.push(label);
+    return saved;
+  }
+  function byChat(config) {
+    return new Map(config.bindings.map((item) => {
+      const row = feishuBinding({ ...item, chat_id: item.chat_id.trim(), name: item.name.trim() });
+      return [row.chat_id, row];
+    }));
+  }
+  const before = byChat(base), mine = byChat(draft), saved = byChat(latest);
+  // A Chat ID edit is a removal and an addition in the submitted list. If
+  // either side collides, accepting saved values must not apply half the move.
+  const removed = [...before.keys()].filter((chat) => !mine.has(chat));
+  const added = [...mine.keys()].filter((chat) => !before.has(chat));
+  const moved = new Set([...removed, ...added]);
+  const moveConflict = removed.length > 0 && added.length > 0 && [...moved].some((chat) =>
+    !same(before.get(chat), saved.get(chat)) && !same(mine.get(chat), saved.get(chat)));
+  if (moveConflict) conflicts.push('新增与移除的会话');
+  const bindings = [];
+  for (const chat of new Set([...saved.keys(), ...mine.keys(), ...before.keys()])) {
+    const row = moveConflict && moved.has(chat) ? saved.get(chat)
+      : choose(`会话 ${chat}`, before.get(chat), mine.get(chat), saved.get(chat));
+    if (row) bindings.push(row);
+  }
+  const next = {
+    ...latest, bindings,
+    enabled: choose('启用状态', base.enabled, draft.enabled, latest.enabled),
+    owner_sender_ids: choose('管理员', base.owner_sender_ids, draft.owner_sender_ids, latest.owner_sender_ids),
+  };
+  // Saved secrets are write-only. After a concurrent save we cannot verify
+  // which secret is newer, so a replacement needs an explicit user decision.
+  if (draft.app_secret.trim()) conflicts.push('App Secret');
+  return { draft: next, conflicts };
 }
 export function feishuBody(draft) {
   return {

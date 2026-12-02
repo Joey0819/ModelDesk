@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { REMOTE_CLIENT } from '../api-base';
 import { feishuApi } from '../feishu-api';
-import { FEISHU_SETUP_URL, feishuBinding, feishuBody, feishuConnectionStatus, feishuDraft, feishuIssue, feishuSenderIds, roomFeishuSummary, safeFeishuError } from '../feishu-state';
+import { FEISHU_SETUP_URL, feishuBinding, feishuBody, feishuConnectionStatus, feishuDraft, feishuIssue, feishuSenderIds, rebaseFeishuDraft, roomFeishuSummary, safeFeishuError } from '../feishu-state';
 import { groupApi } from '../group-api';
 import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import { useProjects } from '../project-context';
@@ -32,7 +32,7 @@ function BindingRoomSelect({ projectId, roomId, disabled, onChange }) {
   </select>{error && <small className="output-error">{error}</small>}</label>;
 }
 
-export function FeishuConfigurationForm({ draft, projects = [], chats = [], busy = false, onChange, onSave, renderRoomSelect, machine = NEUTRAL_MACHINE }) {
+export function FeishuConfigurationForm({ draft, projects = [], chats = [], busy = false, conflict, onUseLatest, onChange, onSave, renderRoomSelect, machine = NEUTRAL_MACHINE }) {
   const patch = (index, change) => onChange({ ...draft, bindings: draft.bindings.map((binding, at) => at === index ? { ...binding, ...change } : binding) });
   return <form className="connection-editor feishu-config-form" autoComplete="off" onSubmit={onSave}>
     <fieldset disabled={busy}>
@@ -72,7 +72,16 @@ export function FeishuConfigurationForm({ draft, projects = [], chats = [], busy
       <label className="connection-enabled"><input type="checkbox" checked={draft.enabled} onChange={(event) => onChange({ ...draft, enabled: event.target.checked })} /><span>启用飞书收发任务</span></label>
       <p className="connection-help">保存后启动官方长连接；仅处理允许会话，按各会话的指令或自然语言设置接收。无需开放公网端口。</p>
       {draft.enabled && !draft.bindings.length && <p className="feishu-unbound-note">尚未允许任何聊天。可以先保存并连接，以完成飞书事件配置和识别 Chat ID；此时不会执行任何聊天指令。之后需明确添加绑定并保存。</p>}
-      <div className="connection-save"><button type="submit" className="primary-button">{busy ? '正在保存…' : '保存飞书设置'}</button></div>
+      {conflict && <div className="feishu-unbound-note" role="alert">
+        <strong>其他窗口已更新飞书设置，你的草稿仍在这里。</strong>
+        <p>{conflict.fields?.length
+          ? `需要核对：${conflict.fields.join('、')}。你可以继续编辑后重试。`
+          : '重试会读取最新设置，只提交你修改的部分。'}</p>
+        {conflict.latest && <button type="button" className="subtle-button" onClick={onUseLatest}>
+          {conflict.changedBot ? '放弃当前草稿，载入最新机器人设置' : '采用冲突项的最新值，保留其他草稿'}
+        </button>}
+      </div>}
+      <div className="connection-save"><button type="submit" className="primary-button">{busy ? '正在保存…' : conflict ? '保留草稿并重试' : '保存飞书设置'}</button></div>
     </fieldset>
   </form>;
 }
@@ -298,10 +307,20 @@ export function FeishuAllGroupsMatrix({
   </section>;
 }
 
+function savedEditor(config) {
+  const base = feishuDraft(config);
+  return { base, draft: base, conflict: null };
+}
+
 export default function FeishuConnection({ onOpenGroups, onOpenGroupRoom, onOpenTodo, status }) {
   const machine = machineInfo(status);
   const { projects, activeProjectId } = useProjects();
-  const [connection, setConnection] = useState(null), [draft, setDraft] = useState(null), [loading, setLoading] = useState(!REMOTE_CLIENT), [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
+  const [connection, setConnection] = useState(null), [editor, setEditor] = useState(null), [loading, setLoading] = useState(!REMOTE_CLIENT), [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
+  const draft = editor?.draft;
+  const setDraft = (change) => setEditor((previous) => previous && ({
+    ...previous, draft: typeof change === 'function' ? change(previous.draft) : change,
+    conflict: previous.conflict ? {} : null,
+  }));
   const [loadError, setLoadError] = useState('');
   const [chats, setChats] = useState([]), [pageToken, setPageToken] = useState(null);
   const alive = useRef(true), secretRef = useRef(''), formAnchorRef = useRef(null);
@@ -318,7 +337,11 @@ export default function FeishuConnection({ onOpenGroups, onOpenGroupRoom, onOpen
           throw roomsFailure;
         }
       }
-      if (alive.current) { setConnection(result); if (initializeDraft) setDraft(feishuDraft(result.config)); setLoadError(''); }
+      if (alive.current) {
+        setConnection(result);
+        if (initializeDraft) setEditor((previous) => !previous || previous.base === previous.draft ? savedEditor(result.config) : previous);
+        setLoadError('');
+      }
     } catch (failure) { if (alive.current) setLoadError(safeFeishuError(failure, secretRef.current)); }
     finally { if (alive.current) setLoading(false); }
   }, []);
@@ -351,27 +374,50 @@ export default function FeishuConnection({ onOpenGroups, onOpenGroupRoom, onOpen
     const issue = feishuIssue(draft);
     if (issue) { setError(issue); return; }
     perform(async () => {
-      const result = await feishuApi.save(feishuBody(draft));
+      let pending = draft;
+      let revision = editor.base.edit_revision;
+      if (editor.conflict) {
+        const current = await feishuApi.get();
+        if (!alive.current) return;
+        const latest = feishuDraft(current.config);
+        if (!latest.edit_revision) throw new Error('暂时无法读取最新飞书设置，你的草稿已保留。');
+        const merged = rebaseFeishuDraft(editor.base, draft, latest);
+        if (merged.conflicts.length) {
+          setEditor((previous) => ({ ...previous, conflict: { latest, fields: merged.conflicts, changedBot: merged.changedBot } }));
+          return;
+        }
+        pending = merged.draft;
+        revision = latest.edit_revision;
+      }
+      let result;
+      try {
+        result = await feishuApi.save(feishuBody(pending), revision);
+      } catch (failure) {
+        if (failure.code !== 'feishu_stale_config') throw failure;
+        if (alive.current) setEditor((previous) => ({ ...previous, conflict: {} }));
+        return;
+      }
       if (!alive.current) return;
       setConnection((previous) => ({ ...previous, ...result, rooms: result.rooms ?? previous?.rooms }));
-      setDraft(feishuDraft(result.config)); setChats([]); setPageToken(null);
-      setNotice('飞书设置已保存。请核对上方的实际连接状态，再从允许的飞书会话发送任务验证收发。');
+      setEditor(savedEditor(result.config)); setChats([]); setPageToken(null);
+      setNotice(editor.conflict ? '你的草稿已保存，其他窗口的修改已保留。' : '飞书设置已保存。请核对上方的实际连接状态，再从允许的飞书会话发送任务验证收发。');
       window.dispatchEvent(new Event('modeldesk-feishu-changed'));
     });
   };
+  const useLatestValues = () => {
+    const latest = editor.conflict.latest;
+    const merged = rebaseFeishuDraft(editor.base, draft, latest);
+    setEditor({ base: latest, draft: merged.draft, conflict: null });
+    setError('');
+    setNotice('已载入最新值。请核对草稿后保存。');
+  };
   const enableAllGroups = () => {
-    const sourceConfig = connection?.config;
-    if (!sourceConfig?.bindings?.length) return;
+    const binding = connection?.config?.bindings?.[0];
+    if (!binding) return;
     perform(async () => {
-      const baseDraft = feishuDraft(sourceConfig);
-      const nextDraft = {
-        ...baseDraft,
-        bindings: baseDraft.bindings.map((item, idx) => idx === 0 ? { ...item, allow_all_groups: true } : item),
-      };
-      const result = await feishuApi.save(feishuBody(nextDraft));
+      await feishuApi.enableAllGroups(binding.room_id, binding.chat_id, binding.project_id);
+      await reload(true);
       if (!alive.current) return;
-      setConnection((previous) => ({ ...previous, ...result, rooms: result.rooms ?? previous?.rooms }));
-      setDraft(feishuDraft(result.config));
       setNotice('已一键开启「全部项目群接入」。在飞书发送 /modeldesk groups 即可查看并切换全部项目群。');
       window.dispatchEvent(new Event('modeldesk-feishu-changed'));
     });
@@ -418,7 +464,7 @@ export default function FeishuConnection({ onOpenGroups, onOpenGroupRoom, onOpen
     {!REMOTE_CLIENT && connection && <FeishuRecentReceipts recent={connection.recent} onOpenTodo={onOpenTodo} />}
     {!REMOTE_CLIENT && connection && <FeishuAllGroupsMatrix rooms={connection.rooms} config={connection.config} status={connection.status} activeProjectId={activeProjectId} busy={busy} onOpenGroupRoom={onOpenGroupRoom} onEnableAllGroups={enableAllGroups} onAddRoomBinding={addRoomBinding} />}
     {!REMOTE_CLIENT && latestObserved && <p className="connection-help" role="status">最近一条手机消息：{latestObserved.last_reason}</p>}
-    {!REMOTE_CLIENT && draft && <div ref={formAnchorRef}><FeishuConfigurationForm draft={draft} projects={projects} chats={chats} busy={busy} machine={machine} onChange={setDraft} onSave={save} renderRoomSelect={(binding, onChange, index) => <BindingRoomSelect key={`${index}:${binding.project_id || 'unassigned'}`} projectId={binding.project_id} roomId={binding.room_id} disabled={busy} onChange={onChange} />} /></div>}
+    {!REMOTE_CLIENT && draft && <div ref={formAnchorRef}><FeishuConfigurationForm draft={draft} projects={projects} chats={chats} busy={busy} machine={machine} conflict={editor.conflict} onUseLatest={useLatestValues} onChange={setDraft} onSave={save} renderRoomSelect={(binding, onChange, index) => <BindingRoomSelect key={`${index}:${binding.project_id || 'unassigned'}`} projectId={binding.project_id} roomId={binding.room_id} disabled={busy} onChange={onChange} />} /></div>}
     {!REMOTE_CLIENT && draft && <details className="feishu-observed-chats"><summary>最近收到的未绑定会话（{unboundChats.length}）</summary><p>{unboundChats.length ? '这些会话只保留识别信息，尚未授权执行。你需要添加绑定并保存，才能接受对应会话的指令。' : '暂无未绑定会话。长连接在线并保存事件配置后，向机器人发送消息，再刷新连接状态。'}</p><ul>{unboundChats.map((chat) => <li key={chat.chat_id}><div><code>{chat.chat_id}</code><small>{chat.chat_type === 'p2p' ? '单聊' : '群聊'}{chat.last_sender_id ? ` · 最近发起人：${chat.last_sender_id}` : ''}</small></div><button type="button" className="subtle-button" disabled={busy} onClick={() => setDraft((previous) => ({ ...previous, bindings: [...previous.bindings, feishuBinding({ chat_id: chat.chat_id, project_id: activeProjectId })] }))}>添加为允许会话</button></li>)}</ul></details>}
   </section>;
 }

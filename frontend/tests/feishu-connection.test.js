@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { buildSync } from 'esbuild';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { FEISHU_SETUP_URL, feishuBinding, feishuBody, feishuConnectionStatus, feishuDraft, feishuIssue, feishuSenderIds, roomFeishuSummary, safeFeishuError } from '../src/feishu-state.js';
+import { FEISHU_SETUP_URL, feishuBinding, feishuBody, feishuConnectionStatus, feishuDraft, feishuIssue, feishuSenderIds, rebaseFeishuDraft, roomFeishuSummary, safeFeishuError } from '../src/feishu-state.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const compiled = buildSync({ stdin: { contents: 'export {FeishuAllGroupsMatrix,FeishuConfigurationForm,FeishuConnectionOverview,FeishuRecentReceipts} from "./src/components/FeishuConnection.jsx"; export {default as GroupFeishuDialog, GroupFeishuAccess, FeishuReuseChoices} from "./src/components/GroupFeishuDialog.jsx"; export {feishuApi} from "./src/feishu-api.js"; export {machineInfo} from "./src/machine.js";', resolveDir: root }, bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', write: false, external: ['react', 'react/jsx-runtime'], define: { 'import.meta.env': '{}' }, loader: { '.css': 'empty' } });
@@ -14,7 +14,7 @@ const filename = path.join(root, 'tests/feishu-virtual.cjs');
 const module = new Module(filename); module.paths = Module._nodeModulePaths(path.dirname(filename)); module._compile(compiled.outputFiles[0].text, filename);
 const { FeishuAllGroupsMatrix, FeishuConfigurationForm, FeishuConnectionOverview, FeishuRecentReceipts, GroupFeishuDialog, GroupFeishuAccess, FeishuReuseChoices, feishuApi, machineInfo } = module.exports;
 const binding = { chat_id: 'oc_allowed', name: 'Work group', project_id: 'project-a', room_id: 'room-a', allowed_sender_ids: ['ou_owner'], allow_native: false, natural_language_tasks: false };
-const config = { app_id: 'cli_myapp', enabled: true, has_app_secret: true, bindings: [binding] };
+const config = { app_id: 'cli_myapp', enabled: true, has_app_secret: true, bindings: [binding], edit_revision: 'initial-test-version' };
 
 test('Feishu drafts never restore credentials or arbitrary server fields and body preserves only explicit grants', () => {
   const draft = feishuDraft({ ...config, app_secret: 'server-private-value', token: 'server-token', bindings: [{ ...binding, hidden: 'private', allow_native: undefined }] });
@@ -96,17 +96,53 @@ test('Feishu API uses fixed local endpoints and transmits changed credentials on
   const calls = [];
   globalThis.fetch = async (url, options) => { calls.push({ url, ...options }); return { ok: true, json: async () => ({ config, status: { state: 'disabled' } }) }; };
   try {
-    await feishuApi.get(); await feishuApi.save(feishuBody(feishuDraft(config))); await feishuApi.test(); await feishuApi.chats('page + one');
+    await assert.rejects(feishuApi.save({}, ''), /未提供飞书设置版本/);
+    await feishuApi.get(); await feishuApi.save(feishuBody(feishuDraft(config)), config.edit_revision); await feishuApi.test(); await feishuApi.chats('page + one');
     assert.deepEqual(calls.map((call) => [new URL(call.url).pathname + new URL(call.url).search, call.method]), [
       ['/api/feishu', 'GET'], ['/api/feishu', 'PUT'], ['/api/feishu/test', 'POST'], ['/api/feishu/chats?page_token=page%20%2B%20one', 'GET'],
     ]);
     assert.equal('app_secret' in JSON.parse(calls[1].body), false);
+    assert.equal(calls[1].headers['X-ModelDesk-Feishu-Revision'], config.edit_revision);
     assert.equal(calls[2].body, undefined);
     globalThis.fetch = async () => ({ ok: false, status: 403, json: async () => ({ detail: '仅可在 Mac 配置' }) });
     await assert.rejects(feishuApi.get(), /仅可在 Mac 配置/);
     globalThis.fetch = async () => { throw new Error('offline'); };
     await assert.rejects(feishuApi.get(), /暂时无法访问/);
   } finally { globalThis.fetch = previous; }
+});
+
+test('retry matches bindings by chat ID, keeping other windows’ grants, additions, removals and order', () => {
+  const b = { ...binding, chat_id: 'oc_b' };
+  const removed = { ...binding, chat_id: 'oc_removed' };
+  const added = { ...binding, chat_id: 'oc_added', allow_native: true };
+  const base = feishuDraft({ ...config, bindings: [binding, b, removed] });
+  const draft = feishuDraft({ ...config, bindings: [{ ...binding, name: 'my draft' }, b, removed] });
+  const latest = feishuDraft({ ...config, edit_revision: 'fresh', bindings: [added, { ...b, allowed_sender_ids: ['ou_new'] }, binding] });
+  const result = rebaseFeishuDraft(base, draft, latest);
+  assert.deepEqual(result.conflicts, []);
+  assert.deepEqual(result.draft.bindings, [latest.bindings[0], latest.bindings[1], draft.bindings[0]]);
+  assert.equal(result.draft.edit_revision, 'fresh');
+});
+
+test('concurrent edits of a binding, a deleted binding, or a secret require explicit reconciliation', () => {
+  const base = feishuDraft(config);
+  const mine = feishuDraft({ ...config, bindings: [{ ...binding, name: 'my draft' }] });
+  const latest = feishuDraft({ ...config, bindings: [{ ...binding, room_id: 'different-room', allow_native: true }] });
+  const edited = rebaseFeishuDraft(base, mine, latest);
+  assert.deepEqual(edited.conflicts, ['会话 oc_allowed']);
+  assert.deepEqual(edited.draft.bindings, latest.bindings);
+  assert.deepEqual(rebaseFeishuDraft(base, mine, { ...latest, bindings: [] }).conflicts, edited.conflicts);
+  const secret = rebaseFeishuDraft(base, { ...mine, app_secret: 'new-value' }, base);
+  assert.deepEqual(secret.conflicts, ['App Secret']);
+  assert.equal(secret.draft.app_secret, '');
+  assert.deepEqual(secret.draft.bindings, mine.bindings);
+  const otherBot = rebaseFeishuDraft(base, mine, { ...latest, app_id: 'cli_other' });
+  assert.equal(otherBot.changedBot, true);
+  assert.deepEqual(otherBot.draft.bindings, latest.bindings);
+  const renamed = feishuDraft({ ...config, bindings: [{ ...binding, chat_id: 'oc_renamed' }] });
+  const moved = rebaseFeishuDraft(base, renamed, latest);
+  assert.deepEqual(moved.conflicts, ['新增与移除的会话']);
+  assert.deepEqual(moved.draft.bindings, latest.bindings);
 });
 
 test('Feishu receipt renderer exposes bounded actual delivery failures separately from task completion', () => {

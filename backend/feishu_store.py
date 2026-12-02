@@ -264,11 +264,22 @@ class FeishuStore:
 
     def public_config(self):
         config = self.config()
-        return {key: copy.deepcopy(config.get(key)) for key in ["enabled", "app_id", "owner_sender_ids", "bindings", "updated_at"]} | {"has_app_secret": bool(config.get("app_secret"))}
+        return {key: copy.deepcopy(config.get(key)) for key in ["enabled", "app_id", "owner_sender_ids", "bindings", "updated_at"]} | {
+            "has_app_secret": bool(config.get("app_secret")), "edit_revision": self.edit_revision(config),
+        }
 
-    def save_config(self, request):
+    @staticmethod
+    def edit_revision(config):
+        # A room can grant all-group access without revoking in-flight Feishu
+        # tasks. That changes the bindings while preserving their authorization epoch.
+        version = json.dumps([config["revision"], config["bindings"]], sort_keys=True)
+        return hashlib.sha256(version.encode()).hexdigest()
+
+    def save_config(self, request, *, expected_revision=None):
         with self.lock:
             previous = self.config()
+            if expected_revision is not None and expected_revision != self.edit_revision(previous):
+                raise HTTPException(409, {"code": "feishu_stale_config", "message": "飞书设置已在其他窗口更新。"})
             secret = request.app_secret.get_secret_value() if request.app_secret else ""
             if secret and (len(secret) > 4096 or any(ord(char) < 33 or ord(char) > 126 for char in secret)):
                 raise HTTPException(422, "App Secret 格式无效")

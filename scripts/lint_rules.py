@@ -44,10 +44,8 @@ R1_EXEMPT_FILES = {
 R5_MAX_SCC_ALL = 40
 R5_MAX_SCC_TOP = 36
 
-# R6 atomic JSON write exemptions: legacy upstream conversation store only.
-R6_ATOMIC_JSON_EXEMPT_FILES = {
-    "backend/storage.py",
-}
+# R6 atomic JSON write exemptions: zero exemptions allowed.
+R6_ATOMIC_JSON_EXEMPT_FILES = frozenset()
 
 
 def _r1_guarded(source_lines, lineno):
@@ -797,7 +795,7 @@ def _called_local_names(node):
 
 def check_r6():
     """R6 storage-and-dto: forbid bare non-atomic json.dump(..., open(..., 'w'))
-    in backend/*.py (exempting documented legacy backend/storage.py) AND enforce
+    in backend/*.py (zero exemptions) AND enforce
     that backend/workbench.py list_jobs filters '_'-prefixed internal keys.
     """
     violations = []
@@ -1008,6 +1006,7 @@ def main():
         print(f"R5 最大 SCC (backend/**/*.py): {r5_all_max} / 上限 {R5_MAX_SCC_ALL}")
         print(f"R5 最大 SCC (backend/*.py):    {r5_top_max} / 上限 {R5_MAX_SCC_TOP}")
         print(f"R5 违规数: {sum(1 for v in all_violations if v.startswith('R5 '))}")
+        print(f"R6 豁免数: {len(R6_ATOMIC_JSON_EXEMPT_FILES)}")
         print(f"R6 违规数: {sum(1 for v in all_violations if v.startswith('R6 '))}")
         print(f"总违规数:  {len(all_violations)}")
 

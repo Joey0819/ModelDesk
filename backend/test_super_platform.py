@@ -117,7 +117,7 @@ class PlatformTests(unittest.IsolatedAsyncioTestCase):
         self.store.archive("prompts", one["id"], False)
         reloaded = PlatformStore(self.store.path)
         self.assertEqual(len(reloaded.list("prompts")), 2)
-        self.assertEqual(self.store.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.store.db.path.stat().st_mode & 0o777, 0o600)
 
     async def test_selected_chinese_rag_has_lines_digest_and_no_foreign_content(self):
         one = self.store.put("knowledge", {"name": "实验规则", "content": "样本说明\n动物实验必须核对刺激回读与行为事件时间。\n采样率 1000 Hz。"})
@@ -173,7 +173,8 @@ class PlatformTests(unittest.IsolatedAsyncioTestCase):
         result = platform.import_data(request)
         self.assertFalse(result["credentials_imported"])
         self.assertEqual(len(self.store.list("prompts")), 1)
-        self.assertNotIn("do-not-import", self.store.path.read_text())
+        self.assertNotIn(b"do-not-import", self.store.db.path.read_bytes())
+        self.assertNotIn("do-not-import", json.dumps(self.store.read(), ensure_ascii=False))
 
     async def test_malformed_history_cannot_poison_existing_jobs_or_partially_import(self):
         import uuid

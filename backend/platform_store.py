@@ -14,7 +14,10 @@ from rank_bm25 import BM25Plus
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .state_db import StateDB, default_db, is_default_location, validate_no_symlink
+
 jieba.setLogLevel(40)
+DEFAULT_PATH = Path(__file__).resolve().parents[1] / "data/platform/resources.json"
 KINDS = {"prompts", "knowledge", "memories", "agents", "flows", "mcp"}
 TOOL_IDS = {"math", "text_stats", "web_fetch", "web_search", "knowledge_search", "memory_read", "memory_save", "project_read", "mcp_call", "markdown_to_text", "statistics"}
 MAX_PINNED_CHARACTERS = 8000
@@ -85,28 +88,67 @@ class Resource(BaseModel):
         return list(dict.fromkeys(value))
 
 
+def _isolated_db_path(path: Path) -> Path:
+    if path.suffix == ".sqlite3":
+        return path
+    if path.is_dir():
+        return path / "state.sqlite3"
+    return path.with_suffix(".sqlite3")
+
+
 class PlatformStore:
     def __init__(self, path=None):
-        self.path = Path(path or Path(__file__).resolve().parents[1] / "data/platform/resources.json")
+        self.path = Path(path or DEFAULT_PATH)
         self.lock = threading.RLock()
+        self._is_default = is_default_location(path, DEFAULT_PATH)
+        self.db = (
+            default_db()
+            if self._is_default
+            else StateDB(_isolated_db_path(self.path), enforce_cross_store_fks=False)
+        )
 
-    def read(self):
-        if not self.path.exists():
-            return {kind: {} for kind in KINDS}
+    def _legacy_fallback_or_import(self, *, write=False):
         try:
-            value = json.loads(self.path.read_text())
-            return {kind: value.get(kind, {}) for kind in KINDS}
+            validate_no_symlink(self.path)
+        except ValueError as error:
+            raise HTTPException(500, "平台资源文件无法读取，原文件已保留。") from error
+        if self.db.exists():
+            return None
+        if not self.path.exists():
+            return None
+        try:
+            value = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(value, dict):
+                raise ValueError("invalid platform resource payload")
         except (ValueError, OSError) as error:
             raise HTTPException(500, "平台资源文件无法读取，原文件已保留。") from error
+        if self._is_default and not write:
+            return {kind: value.get(kind, {}) for kind in KINDS}
+        self.db.import_legacy_platform_resources(self.path)
+        return None
+
+    def read(self):
+        with self.lock:
+            fallback = self._legacy_fallback_or_import(write=False)
+            if fallback is not None:
+                return fallback
+            return self.db.list_platform_resources()
 
     def save(self, data):
-        from .execution_store import save_json
-        save_json(self.path, data)
+        """Atomically persist a {kind: {id: item}} resource map into SQLite."""
+        with self.lock:
+            with self.db.connect(write=True) as conn:
+                conn.execute("DELETE FROM platform_resources")
+                for kind in KINDS:
+                    for item in (data.get(kind) or {}).values():
+                        self.db.upsert_platform_resource(kind, item, conn=conn)
 
     def list(self, kind, archived=False, project_id=None, scope="all"):
         self.check_kind(kind)
         with self.lock:
-            items = [copy.deepcopy(item) for item in self.read()[kind].values() if bool(item.get("archived")) == archived]
+            fallback = self._legacy_fallback_or_import(write=False)
+            bucket = fallback[kind] if fallback is not None else self.db.list_platform_resources(kind)
+            items = [copy.deepcopy(item) for item in bucket.values() if bool(item.get("archived")) == archived]
         if scope not in {"all", "global", "project"} or (scope == "project" and not project_id):
             raise HTTPException(422, "资源范围无效；项目范围需要选择项目")
         if scope == "global":
@@ -129,7 +171,8 @@ class PlatformStore:
         except (ValueError, TypeError) as error:
             raise HTTPException(422, "资源 ID 无效") from error
         with self.lock:
-            item = self.read()[kind].get(identifier)
+            fallback = self._legacy_fallback_or_import(write=False)
+            item = fallback[kind].get(identifier) if fallback is not None else self.db.get_platform_resource(kind, identifier)
             if not item or (item.get("archived") and not allow_archived):
                 raise HTTPException(404, "资源不存在或已归档")
             return copy.deepcopy(item)
@@ -140,7 +183,7 @@ class PlatformStore:
         expected_revision = validated.pop("expected_revision", None)
         validated["expected_revision"] = None
         with self.lock:
-            data = self.read()
+            self._legacy_fallback_or_import(write=True)
             existing = self.get(kind, identifier) if identifier else None
             if expected_revision is not None and (not existing or expected_revision != existing.get("revision", 1)):
                 raise HTTPException(409, "记忆已在其他窗口更新；请刷新并核对后保存，原内容未被覆盖")
@@ -158,34 +201,33 @@ class PlatformStore:
                 item["revision"] = existing.get("revision", 1) + 1 if existing else 1
                 item["versions"] = copy.deepcopy(existing.get("versions") or [memory_version(existing)]) if existing else []
                 item["versions"].append(memory_version(item))
-                validate_pinned_budget(data[kind], item)
-            data[kind][identifier] = item
-            self.save(data)
+                validate_pinned_budget(self.db.list_platform_resources(kind), item)
+            self.db.upsert_platform_resource(kind, item)
             return copy.deepcopy(item)
 
     def archive(self, kind, identifier, archived=True):
         with self.lock:
+            self._legacy_fallback_or_import(write=True)
             item = self.get(kind, identifier, allow_archived=True)
-            data = self.read()
-            if kind == 'memories' and not item.get('versions'):
-                item['versions']=[memory_version(item)]
+            if kind == "memories" and not item.get("versions"):
+                item["versions"] = [memory_version(item)]
             item.update(archived=archived, updated_at=timestamp())
             if kind == "memories":
                 item["revision"] = item.get("revision", 1) + 1
                 item.setdefault("versions", []).append(memory_version(item))
-                validate_pinned_budget(data[kind], item)
-            data[kind][item["id"]] = item
-            self.save(data)
+                validate_pinned_budget(self.db.list_platform_resources(kind), item)
+            self.db.upsert_platform_resource(kind, item)
             return {"id": item["id"], "archived": archived, "recoverable": True}
 
     def import_resources(self, validated, conflict):
-        """Preserve UUID references in portable backups; commit one atomic file."""
+        """Preserve UUID references in portable backups; commit one atomic SQLite transaction."""
         with self.lock:
-            data = self.read()
+            self._legacy_fallback_or_import(write=True)
+            data = self.db.list_platform_resources()
             imported, skipped, mapping = 0, 0, {}
             prepared = []
             for kind, body, old_id in validated:
-                body=validate_resource(kind,body)
+                body = validate_resource(kind, body)
                 identifier = str(uuid.UUID(old_id)) if old_id else str(uuid.uuid4())
                 existing = data[kind].get(identifier)
                 same = next((item for item in data[kind].values() if item["name"] == body["name"] and item["content"] == body["content"] and item.get("project_id") == body.get("project_id")), None)
@@ -199,6 +241,7 @@ class PlatformStore:
                 if old_id:
                     mapping[old_id] = identifier
                 prepared.append((kind, copy.deepcopy(body), identifier, old_id))
+            to_commit = []
             for kind, body, identifier, old_id in prepared:
                 if body.get("workflow"):
                     for field in ["knowledge_ids", "mcp_server_ids"]:
@@ -209,13 +252,17 @@ class PlatformStore:
                         "provenance": {"source": "data_import", "original_id": old_id}}
                 if kind == "knowledge":
                     item.update(sha256=hashlib.sha256(item["content"].encode()).hexdigest(), chunks=chunks(item["content"]))
-                if kind == 'memories':
-                    item['revision']=1
-                    item['versions']=[memory_version(item)]
-                    validate_pinned_budget(data[kind],item)
+                if kind == "memories":
+                    item["revision"] = 1
+                    item["versions"] = [memory_version(item)]
+                    validate_pinned_budget(data[kind], item)
                 data[kind][identifier] = item
+                to_commit.append((kind, item))
                 imported += 1
-            self.save(data)
+            if to_commit:
+                with self.db.connect(write=True) as conn:
+                    for kind, item in to_commit:
+                        self.db.upsert_platform_resource(kind, item, conn=conn)
             return imported, skipped
 
     def search(self, kind, query, identifiers=None, scope=None, limit=5, project_id=None):

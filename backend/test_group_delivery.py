@@ -272,7 +272,6 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("director", mgr.jobs[job_id]["_skill_snapshots"])
 
     def test_delivery_progress_emits_deltas_and_throttles_checkpoints(self):
-        from backend import execution_store
         with tempfile.TemporaryDirectory() as folder:
             mgr = workbench.JobManager(Path(folder) / "jobs")
             job = current(status="running", created_at="2026-12-02T00:00:00+00:00", updated_at="2026-12-02T00:00:00+00:00")
@@ -280,13 +279,13 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             mgr.wakeups[job["id"]] = asyncio.Event()
 
             writes = []
-            real_save = execution_store.save_checkpoint
+            real_persist = mgr._persist_job
 
-            def spy(directory, identifier, value):
+            def spy(identifier, value):
                 writes.append((identifier, len(json.dumps(value, ensure_ascii=False).encode("utf-8")), copy.deepcopy(value)))
-                return real_save(directory, identifier, value)
+                return real_persist(identifier, value)
 
-            with patch.object(execution_store, "save_checkpoint", side_effect=spy):
+            with patch.object(mgr, "_persist_job", side_effect=spy):
                 mgr.save(job, sync_board=False)
                 mgr.emit(job, "started", sync_board=False, mode="group")
                 # Rapid delta + log ticks are throttled while in-memory events still record them.
@@ -330,7 +329,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                 mgr.emit(job, "complete", sync_board=False, result=result)
                 self.assertEqual(len(writes), 7)
 
-            persisted = json.loads((mgr.directory / f"{job['id']}.json").read_text(encoding="utf-8"))
+            self.assertFalse((mgr.directory / f"{job['id']}.json").exists())
+            persisted = mgr.db.get_workbench_job(job["id"])
             self.assertNotIn("_last_delivery_emit", persisted)
             del_events = [e["delivery"] for e in persisted["events"] if e["type"] == "delivery"]
             self.assertEqual(len(del_events), 7)

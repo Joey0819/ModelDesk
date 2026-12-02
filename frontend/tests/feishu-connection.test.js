@@ -9,10 +9,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { FEISHU_SETUP_URL, feishuBinding, feishuBody, feishuConnectionStatus, feishuDraft, feishuIssue, feishuSenderIds, rebaseFeishuDraft, roomFeishuSummary, safeFeishuError } from '../src/feishu-state.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const compiled = buildSync({ stdin: { contents: 'export {FeishuAllGroupsMatrix,FeishuConfigurationForm,FeishuConnectionOverview,FeishuRecentReceipts} from "./src/components/FeishuConnection.jsx"; export {default as GroupFeishuDialog, GroupFeishuAccess, FeishuReuseChoices} from "./src/components/GroupFeishuDialog.jsx"; export {feishuApi} from "./src/feishu-api.js"; export {machineInfo} from "./src/machine.js";', resolveDir: root }, bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', write: false, external: ['react', 'react/jsx-runtime'], define: { 'import.meta.env': '{}' }, loader: { '.css': 'empty' } });
+const compiled = buildSync({ stdin: { contents: 'export {default as FeishuConnection, FeishuAllGroupsMatrix, FeishuConfigurationForm, FeishuConnectionOverview, FeishuRecentReceipts} from "./src/components/FeishuConnection.jsx"; export {default as GroupFeishuDialog, GroupFeishuAccess, FeishuReuseChoices} from "./src/components/GroupFeishuDialog.jsx"; export {FeishuBindingPermissions, FeishuReceiptList, RECEIPT_STATES, padLatin, receiptTimeLabel, selectFeishuReceipts, useFeishuChatDiscovery} from "./src/components/FeishuShared.jsx"; export {feishuApi} from "./src/feishu-api.js"; export {machineInfo} from "./src/machine.js";', resolveDir: root }, bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', write: false, external: ['react', 'react/jsx-runtime'], define: { 'import.meta.env': '{}' }, loader: { '.css': 'empty' } });
 const filename = path.join(root, 'tests/feishu-virtual.cjs');
 const module = new Module(filename); module.paths = Module._nodeModulePaths(path.dirname(filename)); module._compile(compiled.outputFiles[0].text, filename);
-const { FeishuAllGroupsMatrix, FeishuConfigurationForm, FeishuConnectionOverview, FeishuRecentReceipts, GroupFeishuDialog, GroupFeishuAccess, FeishuReuseChoices, feishuApi, machineInfo } = module.exports;
+const { FeishuConnection, FeishuAllGroupsMatrix, FeishuConfigurationForm, FeishuConnectionOverview, FeishuRecentReceipts, GroupFeishuDialog, GroupFeishuAccess, FeishuReuseChoices, FeishuBindingPermissions, FeishuReceiptList, RECEIPT_STATES, padLatin, receiptTimeLabel, selectFeishuReceipts, useFeishuChatDiscovery, feishuApi, machineInfo } = module.exports;
 const binding = { chat_id: 'oc_allowed', name: 'Work group', project_id: 'project-a', room_id: 'room-a', allowed_sender_ids: ['ou_owner'], allow_native: false, natural_language_tasks: false };
 const config = { app_id: 'cli_myapp', enabled: true, has_app_secret: true, bindings: [binding], edit_revision: 'initial-test-version' };
 
@@ -500,4 +500,92 @@ test('GroupFeishuAccess exposes local 1-click activate and natural-language tips
   assert.doesNotMatch(remoteHtml, /一键设为飞书当前默认群|正在切换飞书默认群/);
   assert.match(remoteHtml, /\/modeldesk use room-mst/);
   assert.match(remoteHtml, /复制切换指令/);
+});
+
+test('FeishuShared FeishuBindingPermissions unifies settings and dialog variants with host-aware copy', () => {
+  assert.equal(typeof FeishuConnection, 'function');
+  assert.equal(typeof useFeishuChatDiscovery, 'function');
+  assert.equal(padLatin('Mac', { before: true, after: true }), ' Mac ');
+  assert.equal(padLatin('这台电脑', { before: true, after: true }), '这台电脑');
+
+  const mac = machineInfo({ platform: { system: 'Darwin', is_macos: true, machine_label: '这台 Mac', machine_short: 'Mac' } });
+  const sample = feishuBinding({
+    chat_id: 'oc_shared',
+    allowed_sender_ids: ['ou_alice', 'ou_bob'],
+    natural_language_tasks: true,
+    allow_all_groups: true,
+    push_group_results: true,
+    allow_native: false,
+  });
+
+  const settingsHtml = renderToStaticMarkup(React.createElement(FeishuBindingPermissions, {
+    binding: sample,
+    machine: mac,
+    senderAriaLabel: '飞书会话 1 允许的用户',
+    onPatch() {},
+  }));
+  assert.match(settingsHtml, /<details class="feishu-binding-advanced"><summary>发起人限制与本机权限<\/summary>/);
+  assert.match(settingsHtml, /aria-label="飞书会话 1 允许的用户"/);
+  assert.match(settingsHtml, /ou_alice\nou_bob/);
+  assert.match(settingsHtml, /直接用自然语言派发任务/);
+  assert.match(settingsHtml, /允许此会话访问与切换全部 ModelDesk 项目群/);
+  assert.match(settingsHtml, /将本群在桌面端 \/ 自动化完成的成果自动推送到飞书/);
+  assert.match(settingsHtml, /\/modeldesk groups/);
+  assert.match(settingsHtml, /<input type="checkbox"\/><span>允许此会话触发Mac原生 Agent（如 Muse）<\/span>/);
+  assert.match(settingsHtml, /Mac 仍需解锁并授予所需权限/);
+
+  const dialogNeutralHtml = renderToStaticMarkup(React.createElement(FeishuBindingPermissions, {
+    binding: { ...sample, allow_native: true, sender_text: 'ou_custom\n' },
+    variant: 'dialog',
+    onPatch() {},
+  }));
+  assert.match(dialogNeutralHtml, /<div class="group-feishu-toggles">/);
+  assert.match(dialogNeutralHtml, /<details class="group-feishu-advanced"><summary>发起人限制与本机权限<\/summary><div class="group-feishu-advanced-body">/);
+  assert.match(dialogNeutralHtml, /<label for="[^"]+">允许的用户 Open ID（可选）<\/label><textarea id="[^"]+" rows="2"/);
+  assert.doesNotMatch(dialogNeutralHtml, /aria-label=/);
+  assert.match(dialogNeutralHtml, /ou_custom\n<\/textarea>/);
+  assert.match(dialogNeutralHtml, /允许此会话触发这台电脑原生 Agent（如 Muse）/);
+  assert.doesNotMatch(dialogNeutralHtml, /class="connection-help"|Mac/);
+
+  const dialogMacHtml = renderToStaticMarkup(React.createElement(FeishuBindingPermissions, {
+    binding: sample,
+    machine: mac,
+    variant: 'dialog',
+    onPatch() {},
+  }));
+  assert.match(dialogMacHtml, /允许此会话触发Mac原生 Agent（如 Muse）/);
+});
+
+test('FeishuShared FeishuReceiptList and helpers unify bounded receipt rendering for global and room views', () => {
+  assert.equal(RECEIPT_STATES.delivered, '回传已确认');
+  assert.equal(receiptTimeLabel('not-a-date'), '');
+  assert.ok(receiptTimeLabel('2026-11-02T05:30:00Z').length > 0);
+
+  const raw = [
+    { id: 'r-old', state: 'delivered', chat_id: 'oc_room', reason: 'Oldest hidden', updated_at: '2026-11-01T00:00:00Z' },
+    { id: 'r-other', state: 'delivered', chat_id: 'oc_other', reason: 'Other chat', updated_at: '2026-11-03T00:00:00Z' },
+    { id: 'r-ok', state: 'delivered', chat_id: 'oc_room', job_id: 'job-1', reason: 'Delivered ok', updated_at: '2026-11-02T01:00:00Z' },
+    { id: 'r-issue', state: 'needs_attention', chat_id: 'oc_room', job_id: 'job-2', reason: 'Upload blocked', updated_at: '2026-11-02T02:00:00Z' },
+    { id: 'r-unknown', state: 'mystery', chat_id: 'oc_room', updated_at: '2026-11-02T03:00:00Z' },
+  ];
+  const filtered = selectFeishuReceipts(raw, { chatIds: new Set(['oc_room']), limit: 3 });
+  assert.deepEqual(filtered.map((item) => item.id), ['r-unknown', 'r-issue', 'r-ok']);
+  assert.deepEqual(selectFeishuReceipts(raw, { chatIds: new Set() }), []);
+
+  const roomHtml = renderToStaticMarkup(React.createElement(FeishuReceiptList, {
+    records: filtered,
+    issueClassName: 'issue',
+  }));
+  assert.match(roomHtml, /<strong class="">状态待核对<\/strong>/);
+  assert.match(roomHtml, /<strong class="issue">收发需要处理<\/strong>/);
+  assert.match(roomHtml, /<strong class="">回传已确认<\/strong>/);
+  assert.match(roomHtml, /<code>飞书会话：oc_room<\/code><code>关联任务：job-2<\/code>/);
+  assert.ok(roomHtml.indexOf('Upload blocked') < roomHtml.indexOf('Delivered ok'));
+
+  const emptyRoomHtml = renderToStaticMarkup(React.createElement(FeishuReceiptList, {
+    records: [],
+    emptyClassName: 'group-feishu-hint',
+    emptyText: '暂无与本群绑定的飞书指令回执。',
+  }));
+  assert.equal(emptyRoomHtml, '<p class="group-feishu-hint">暂无与本群绑定的飞书指令回执。</p>');
 });

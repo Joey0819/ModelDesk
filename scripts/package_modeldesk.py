@@ -26,7 +26,7 @@ def main():
     assert info["CFBundleIdentifier"] == "local.modeldesk.workbench"
     assert (bundle / "Contents/MacOS/ModelDesk").is_file()
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
-    report = ROOT / "data/packaging-validation.json"
+    report = workspace / "releases/packaging-validation.json"
     report.parent.mkdir(exist_ok=True, parents=True)
     report.write_text(json.dumps({"bundle": str(bundle), "version": info["CFBundleShortVersionString"], "production_frontend_built": True, "signature_verified": True}, indent=2))
     print("Verified application:", bundle)

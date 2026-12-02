@@ -17,9 +17,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .attachments import secret_text
 from .model_connections import require_local_admin
+from .state_db import StateDB, default_db, is_default_location, validate_no_symlink
 
 ROOT = Path(__file__).resolve().parents[1]
-DIRECTORY = ROOT / 'data/skills'
+DEFAULT_DIRECTORY = ROOT / 'data/skills'
+DIRECTORY = DEFAULT_DIRECTORY
 LEMO_COMMIT = '508848acb2b4930c4041fef4d594120da1525bff'
 LEMO_URL = 'https://github.com/lemomo-ai/lemo-opuscar'
 PSTACK_URL = 'https://github.com/cursor/plugins'
@@ -113,18 +115,59 @@ def identifier(value):
     return value
 
 
-def get_skill(value):
-    path = DIRECTORY / identifier(value) / 'manifest.json'
-    if DIRECTORY.is_symlink() or path.parent.is_symlink() or path.is_symlink():
-        raise HTTPException(409, 'Skill 路径无效')
+def _db():
     try:
-        data = json.loads(path.read_text())
-        if data['id'] != value or hashlib.sha256(data['instructions'].encode()).hexdigest() != data['sha256']:
-            raise ValueError()
-        return data
+        validate_no_symlink(DIRECTORY)
+    except ValueError:
+        raise HTTPException(409, 'Skill 路径无效') from None
+    if is_default_location(DIRECTORY, DEFAULT_DIRECTORY):
+        return default_db()
+    try:
+        return StateDB(DIRECTORY / 'state.sqlite3', enforce_cross_store_fks=False)
+    except ValueError:
+        raise HTTPException(409, 'Skill 路径无效') from None
+
+
+def _verify_skill_payload(value, data, expected_sha=None):
+    if (
+        not isinstance(data, dict)
+        or data.get('id') != value
+        or not isinstance(data.get('instructions'), str)
+        or not isinstance(data.get('sha256'), str)
+    ):
+        raise ValueError()
+    computed = hashlib.sha256(data['instructions'].encode()).hexdigest()
+    if computed != data['sha256']:
+        raise ValueError()
+    if expected_sha is not None and computed != expected_sha:
+        raise ValueError()
+    return data
+
+
+def get_skill(value):
+    value = identifier(value)
+    folder = DIRECTORY / value
+    path = folder / 'manifest.json'
+    if DIRECTORY.is_symlink() or folder.is_symlink() or path.is_symlink():
+        raise HTTPException(409, 'Skill 路径无效')
+    db = _db()
+    try:
+        row = db.get_skill_raw(value)
+    except ValueError:
+        raise HTTPException(409, 'Skill 路径无效') from None
+    if row is not None:
+        sql_sha, raw = row
+        try:
+            data = json.loads(raw)
+            return _verify_skill_payload(value, data, expected_sha=sql_sha)
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(409, 'Skill 内容校验失败，请重新安装') from None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return _verify_skill_payload(value, data)
     except FileNotFoundError:
         raise HTTPException(422, f'Skill {value} 尚未安装，请到 Agent 与连接 → Skills 安装') from None
-    except (ValueError, KeyError):
+    except (ValueError, KeyError, TypeError, OSError):
         raise HTTPException(409, 'Skill 内容校验失败，请重新安装') from None
 
 
@@ -133,19 +176,16 @@ def put_skill(value, name, instructions, *, description='', source='local', revi
     if secret_text(instructions) or secret_text(name) or secret_text(description):
         raise HTTPException(422, 'Skill 不得包含密钥或凭据')
     folder = DIRECTORY / value
-    if DIRECTORY.is_symlink() or folder.is_symlink():
+    target = folder / 'manifest.json'
+    if DIRECTORY.is_symlink() or folder.is_symlink() or target.is_symlink():
         raise HTTPException(409, 'Skill 路径无效')
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     item = dict(id=value, name=name, instructions=instructions, description=description, source=source, revision=revision,
                 renderer=renderer, sha256=hashlib.sha256(instructions.encode()).hexdigest())
-    # UUID-only RunStore is intentionally not used for named packages.
-    target = folder / 'manifest.json'
-    if target.is_symlink():
-        raise HTTPException(409, 'Skill 路径无效')
-    with tempfile.NamedTemporaryFile(mode='w', dir=folder, delete=False) as handle:
-        json.dump(item, handle, ensure_ascii=False)
-        temporary = Path(handle.name)
-    temporary.replace(target)
+    db = _db()
+    try:
+        db.upsert_skill(item)
+    except ValueError:
+        raise HTTPException(409, 'Skill 路径无效') from None
     return public_skill(item)
 
 
@@ -221,11 +261,22 @@ def install_lemo_files(folder):
 @router.get('')
 async def list_skills():
     installed = []
-    if DIRECTORY.exists():
+    seen = set()
+    db = _db()
+    if db.exists():
+        for skill_id, _, _ in db.list_skills_raw():
+            if re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,79}', skill_id):
+                try:
+                    installed.append(public_skill(get_skill(skill_id)))
+                    seen.add(skill_id)
+                except HTTPException:
+                    continue
+    if DIRECTORY.exists() and not DIRECTORY.is_symlink():
         for folder in DIRECTORY.iterdir():
-            if folder.is_dir() and not folder.is_symlink() and re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,79}', folder.name):
+            if folder.is_dir() and not folder.is_symlink() and re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,79}', folder.name) and folder.name not in seen:
                 try:
                     installed.append(public_skill(get_skill(folder.name)))
+                    seen.add(folder.name)
                 except HTTPException:
                     continue
     from .skill_renderer import ready

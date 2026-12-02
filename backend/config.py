@@ -22,6 +22,3 @@ CHAIRMAN_MODEL = os.getenv("CHAIRMAN_MODEL", "google/gemini-3-pro-preview")
 # OpenRouter API endpoint
 OPENROUTER_API_URL = os.getenv("LLM_API_BASE", "https://openrouter.ai/api/v1").rstrip("/") + "/chat/completions"
 TITLE_MODEL = os.getenv("TITLE_MODEL", CHAIRMAN_MODEL)
-
-# Data directory for conversation storage
-DATA_DIR = "data/conversations"

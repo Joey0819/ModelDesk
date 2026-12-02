@@ -356,18 +356,19 @@ class GroupRoomTests(unittest.IsolatedAsyncioTestCase):
             "create_time": str(int(time.time() * 1000)),
         }
         worker = AsyncMock()  # Hold execution at the accepted checkpoint without a model call.
+        from backend.state_db import StateDB
         with (patch.object(todo_board, "BOARD_FILE", self.root / "board.json"), patch.object(todo_board, "_cache", None),
               patch.object(self.jobs, "_todo_sync_enabled", True), patch.object(self.jobs, "run", worker),
               patch.object(controller, "reply_once", reply)):
             identifier = intake.ingest(event)
-            with (patch.object(todo_board, "_save_board", side_effect=OSError("temporary board write failure")),
+            with (patch.object(StateDB, "upsert_todo_task", side_effect=OSError("temporary board write failure")),
                   self.assertLogs("backend.todo_sync", "ERROR")):
                 await controller.tick()
             receipt = intake.events()[0]
             self.assertEqual(receipt["state"], "monitoring")
             job = self.jobs.get(receipt["job_id"])
             self.assertEqual(job["external_source"]["message_id"], event["message_id"])
-            self.assertTrue((self.jobs.directory / f"{job['id']}.json").is_file())
+            self.assertIsNotNone(self.jobs.db.get_workbench_job(job["id"]))
 
             listed = await self.client.get("/api/todo", params=self.params(room, room_id=room["id"]))
             self.assertEqual(listed.status_code, 200, listed.text)
@@ -454,9 +455,12 @@ class GroupRoomTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cards[manual["id"]]["status"], "review")
             self.assertEqual(cards[manual["id"]]["source_status"], "blocked")
             self.assertEqual(cards[manual["id"]]["title"], "验收说明")
-            checkpoint = board_file.read_bytes()
-            restored.recover()
-            self.assertEqual(board_file.read_bytes(), checkpoint)
+            from backend.state_db import StateDB
+            checkpoint = todo_board._db().list_todo_tasks(include_archived=True)
+            with patch.object(StateDB, "upsert_todo_task", wraps=StateDB.upsert_todo_task, autospec=True) as upsert:
+                restored.recover()
+                self.assertEqual(upsert.call_count, 0)
+            self.assertEqual(todo_board._db().list_todo_tasks(include_archived=True), checkpoint)
 
     async def test_concurrent_message_retries_dispatch_once_and_replay_after_restart(self):
         room = await self.room()
@@ -512,6 +516,7 @@ class GroupRoomTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.jobs.tasks, {})
         self.assertEqual(self.jobs.wakeups, {})
         self.assertEqual(list(self.jobs.directory.glob("*.json")), [])
+        self.assertEqual(self.jobs.db.list_workbench_jobs(), [])
         self.assertEqual(self.calls, [])
         job = await self.send(room, recipient_member_ids=["writer"], client_request_id=receipt)
         self.assertEqual(job["group_client_request_id"], receipt)
@@ -652,7 +657,7 @@ class GroupRoomTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("给出初稿", self.calls[0]["messages"][0]["content"])
         self.assertNotIn("changed role", str(self.calls))
         self.assertEqual(job["group_team_snapshot"], room["team_snapshot"])
-        self.assertEqual((self.root / "rooms" / (room["id"] + ".json")).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.rooms.db.path.stat().st_mode & 0o777, 0o600)
 
     async def test_old_team_and_room_defaults_preserve_original_snapshot_and_hash(self):
         team_path = self.teams.atomic.directory / (self.team["id"] + ".json")
@@ -669,12 +674,11 @@ class GroupRoomTests(unittest.IsolatedAsyncioTestCase):
         room = await self.room()
         room["team_snapshot"] = legacy
         self.rooms.save(room)
-        room_path = self.rooms.atomic.directory / (room["id"] + ".json")
-        original_room = room_path.read_bytes()
+        original_room = self.rooms.db.get_group_room_raw(room["id"])
         restored = self.rooms.get(room["id"], self.project["id"])
         self.assertEqual(restored["team_revision"], groups.team_revision(legacy))
         self.assertEqual(restored["team_snapshot"], legacy)
-        self.assertEqual(room_path.read_bytes(), original_room)
+        self.assertEqual(self.rooms.db.get_group_room_raw(room["id"]), original_room)
         await self.send(restored)
         self.assertEqual([call["model"] for call in self.calls], ["a", "b"])
 
@@ -761,7 +765,7 @@ class GroupRoomTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["autonomy"]["state"], "running")
         self.assertEqual(job["autonomy"]["attempts"], 0)
         self.assertEqual(job["autonomy"]["max_attempts"], 2)
-        persisted = json.loads((self.jobs.directory / (job["id"] + ".json")).read_text())
+        persisted = self.jobs.db.get_workbench_job(job["id"])
         self.assertEqual(persisted["autonomy"], job["autonomy"])
         self.assertNotIn("autonomy", legacy.json())
 
@@ -1152,22 +1156,24 @@ class GroupRoomTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_room_records_and_symlinks_are_preserved(self):
         room = await self.room()
-        path = self.root / "rooms" / (room["id"] + ".json")
-        original = path.read_text()
-        path.write_text("not json")
+        original = self.rooms.db.get_group_room_raw(room["id"])
+        with self.rooms.db.connect(write=True) as conn:
+            conn.execute("UPDATE group_rooms SET payload_json = ? WHERE id = ?", ("not json", room["id"]))
         self.assertEqual(self.rooms.list(room["project_id"]), [])
         with self.assertRaises(HTTPException):
             self.rooms.get(room["id"], room["project_id"])
-        self.assertEqual(path.read_text(), "not json")
-        path.unlink()
+        self.assertEqual(self.rooms.db.get_group_room_raw(room["id"]), "not json")
+        # Remove SQLite row and plant a symlinked legacy record; both get() and save() fail closed.
+        self.rooms.db.delete_group_room(room["id"])
+        path = self.root / "rooms" / (room["id"] + ".json")
         outside = self.root / "outside.json"
-        outside.write_text(original)
+        outside.write_text(original, encoding="utf-8")
         path.symlink_to(outside)
         with self.assertRaises(HTTPException):
             self.rooms.get(room["id"], room["project_id"])
         with self.assertRaises(HTTPException):
             self.rooms.save(room)
-        self.assertEqual(outside.read_text(), original)
+        self.assertEqual(outside.read_text(encoding="utf-8"), original)
 
     def muse_task(self, room, **changes):
         from backend.muse_bridge import VERIFICATION

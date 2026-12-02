@@ -69,7 +69,7 @@ class MuseTests(unittest.IsolatedAsyncioTestCase):
             if command == "probe":
                 return {"ok": True, "installed": True, "permission": True}
             if command == "submit":
-                stored = json.loads((self.manager.store.directory / (payload["request_id"] + ".json")).read_text())
+                stored = self.manager.db.get_muse_task(payload["request_id"])
                 self.assertEqual(stored["status"], "dispatching")
                 self.assertIsNone(stored["sent"])
                 self.assertTrue(stored["uncertain"])
@@ -123,7 +123,7 @@ class MuseTests(unittest.IsolatedAsyncioTestCase):
                 restored._todo_sync_enabled = True
                 restored.recover()
                 self.assertEqual([item["id"] for item in (await client.get("/api/todo")).json()], [card["id"]])
-                todo_board._save_board({"schema_version": todo_board.SCHEMA_VERSION, "tasks": []})
+                todo_board._db().clear_todo_tasks()
                 restored.recover()
                 imported = (await client.get("/api/todo", params={"project_id": "none", "room_id": room["id"]})).json()
                 self.assertEqual([item["external_source"]["task_id"] for item in imported], [saved["id"]])
@@ -173,7 +173,7 @@ class MuseTests(unittest.IsolatedAsyncioTestCase):
             result = await self.settle(await self.manager.create(self.request()))
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["_native_resources"], [{"url": url, "label": ("真实视频" * 100)[:200]}])
-        stored = json.loads((self.manager.store.directory / (result["id"] + ".json")).read_text())
+        stored = self.manager.db.get_muse_task(result["id"])
         self.assertEqual(stored["_native_resources"], result["_native_resources"])
         self.assertNotIn("_native_resources", self.manager.list()[0])
         self.assertNotIn("private-download-grant", json.dumps(self.manager.list()))
@@ -669,7 +669,7 @@ print(json.dumps(result))
             await asyncio.wait_for(dispatch_started.wait(), 2)
             in_flight = await self.manager.create(receipt)
             self.assertEqual((in_flight["id"], in_flight["status"]), (accepted["id"], "dispatching"))
-            checkpoint = json.loads((self.manager.store.directory / f"{accepted['id']}.json").read_text())
+            checkpoint = self.manager.db.get_muse_task(accepted["id"])
             self.assertIsNone(checkpoint["sent"])
             self.assertTrue(checkpoint["uncertain"])
             await self.manager.shutdown()
@@ -747,6 +747,7 @@ print(json.dumps(result))
         self.assertFalse(self.manager.records)
         self.assertFalse(self.manager.tasks)
         self.assertEqual(list(self.manager.store.directory.glob("*.json")), [])
+        self.assertEqual(self.manager.db.list_muse_tasks(), [])
 
     async def test_direct_receipt_can_retry_after_task_factory_rejects_worker(self):
         request = self.request(client_request_id=uuid.uuid4())
@@ -774,6 +775,7 @@ print(json.dumps(result))
             self.assertFalse(self.manager.records)
             self.assertFalse(self.manager.tasks)
             self.assertEqual(list(self.manager.store.directory.glob("*.json")), [])
+            self.assertEqual(self.manager.db.list_muse_tasks(), [])
             helper.assert_not_called()
 
             accepted = await self.manager.create(request)
@@ -786,17 +788,18 @@ print(json.dumps(result))
         request = self.request(client_request_id=uuid.uuid4())
         with patch.object(self.manager, "helper_call", self.driver()):
             accepted = await self.settle(await self.manager.create(request))
-        path = self.manager.store.directory / f"{accepted['id']}.json"
-        path.write_text("unreadable", encoding="utf-8")
+        with self.manager.db.connect(write=True) as conn:
+            conn.execute("UPDATE muse_tasks SET payload_json = ? WHERE id = ?", ("unreadable", accepted["id"]))
         restored = MuseManager(self.manager.store.directory)
         restored.recover()
         with self.assertRaises(HTTPException) as conflict:
             await restored.create(request)
         self.assertEqual(conflict.exception.status_code, 409)
         self.assertEqual(conflict.exception.detail["code"], "dispatch_receipt_unverified")
-        self.assertEqual(path.read_text(encoding="utf-8"), "unreadable")
+        with restored.db.connect(write=False) as conn:
+            self.assertEqual(conn.execute("SELECT payload_json FROM muse_tasks WHERE id = ?", (accepted["id"],)).fetchone()[0], "unreadable")
         accepted.pop("_dispatch_request_sha256")
-        path.write_text(json.dumps(accepted))
+        restored.db.upsert_muse_task(accepted)
         restored.recover()
         self.assertEqual(restored.list()[0]["id"], accepted["id"])
         self.assertNotIn("client_request_id", restored.list()[0])

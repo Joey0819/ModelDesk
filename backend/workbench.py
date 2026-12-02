@@ -36,6 +36,7 @@ from .workflow_config import WorkflowConfig, validate_workflow
 from .conversations import build_history, encoded, quoted_history
 from .gateway_catalog import cached_publication
 from .model_connections import model_catalog as connection_models, request_options, store as connection_store, grant_worker, revoke_worker
+from .state_db import StateDB, default_db, is_default_location, validate_no_symlink
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -270,7 +271,14 @@ class JobRequest(BaseModel):
 
 class JobManager:
     def __init__(self, directory=None):
-        self.directory = Path(directory or PROJECT / "data/workbench")
+        default_dir = PROJECT / "data/workbench"
+        self.directory = Path(directory or default_dir)
+        self._is_default = is_default_location(directory, default_dir)
+        self.db = (
+            default_db()
+            if self._is_default
+            else StateDB(self.directory / "state.sqlite3", enforce_cross_store_fks=False)
+        )
         self.jobs = {}
         self.tasks = {}
         self.wakeups = {}
@@ -284,7 +292,7 @@ class JobManager:
         # Only the production manager may write to the real kanban board.
         # Tests (and any other manager built on a scratch directory) must stay
         # isolated; otherwise suite runs leak fixture jobs onto the live board.
-        self._todo_sync_enabled = Path(self.directory).resolve() == (PROJECT / "data/workbench").resolve()
+        self._todo_sync_enabled = self._is_default
         # Transient per-job tracking; never persisted to checkpoints.
         self._last_delivery_emit = {}
         self._last_checkpoint_at = {}
@@ -299,6 +307,10 @@ class JobManager:
             return delivery_status in TERMINAL_DELIVERY_STATUSES
         return True
 
+    def _persist_job(self, job_id, payload):
+        validate_no_symlink(self.directory)
+        return self.db.upsert_workbench_job(payload)
+
     def save(self, job, *, sync_board=True, force=True):
         job.setdefault("schema_version", 1)
         job["outcome_status"] = canonical_outcome_status(job)
@@ -307,13 +319,12 @@ class JobManager:
         last_saved = self._last_checkpoint_at.get(job_id)
         should_write = force or last_saved is None or (now_mono - last_saved) >= self._checkpoint_min_interval
         if should_write:
-            from .execution_store import save_checkpoint
             payload = (
                 {key: value for key, value in job.items() if key != "_last_delivery_emit"}
                 if "_last_delivery_emit" in job
                 else job
             )
-            save_checkpoint(self.directory, job_id, payload)
+            self._persist_job(job_id, payload)
             self._last_checkpoint_at[job_id] = now_mono
         if not sync_board or not self._todo_sync_enabled:
             return
@@ -352,15 +363,39 @@ class JobManager:
             self._todo_pending.clear()
         self._last_delivery_emit.clear()
         self._last_checkpoint_at.clear()
+        validate_no_symlink(self.directory)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for path in self.directory.glob("*.json"):
-            try:
-                job = json.loads(path.read_text())
-                if str(uuid.UUID(job["id"])) != path.stem:
+        candidates = []
+        seen = set()
+        if self.db.exists():
+            for job_id, raw in self.db.list_workbench_jobs_raw():
+                seen.add(job_id)
+                try:
+                    job = json.loads(raw)
+                    if not isinstance(job, dict) or str(uuid.UUID(str(job.get("id")))) != job_id:
+                        continue
+                    candidates.append((job, False))
+                except (ValueError, KeyError, TypeError):
                     continue
+        for path in sorted(self.directory.glob("*.json")):
+            if path.is_symlink() or path.stem in seen:
+                continue
+            try:
+                job = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(job, dict) or str(uuid.UUID(str(job.get("id")))) != path.stem:
+                    continue
+                seen.add(job["id"])
+                candidates.append((job, True))
+            except (ValueError, KeyError, TypeError, OSError):
+                # A malformed local file must not prevent all other jobs loading.
+                continue
+        for job, from_legacy in candidates:
+            try:
                 job.pop("_last_delivery_emit", None)
                 job.setdefault("schema_version", 1)
                 job["outcome_status"] = canonical_outcome_status(job)
+                if from_legacy and not self._is_default:
+                    self._persist_job(job["id"], job)
                 self.jobs[job["id"]] = job
                 self.wakeups[job["id"]] = asyncio.Event()
                 if job["status"] not in TERMINAL:
@@ -389,7 +424,6 @@ class JobManager:
                             workflow["revision"] += 1
                     self.emit(job, "error", sync_board=False, message=job["error"])
             except (ValueError, KeyError, TypeError, OSError):
-                # A malformed local file must not prevent all other jobs loading.
                 continue
         if self._todo_sync_enabled:
             try:

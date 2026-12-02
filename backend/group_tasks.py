@@ -32,8 +32,9 @@ from . import groups, projects
 from .attachments import secret_text
 from .dispatch_receipts import (direct_task_receipt, has_dispatch_receipt, replay_direct_task,
                                 start_agent_worker, unverified_dispatch)
-from .harness.store import RunStore, checked_id
+from .harness.store import checked_id
 from .muse_bridge import local_mutation
+from .state_db import StateDB, default_db, is_default_location, validate_no_symlink
 from .workbench import now, public_error
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -363,37 +364,75 @@ def terminate_process_tree(tree):
     return [process for process in tree if process_alive(process)]
 
 
+class _TaskRecordStore:
+    def __init__(self, directory: Path, db: StateDB):
+        self.directory = directory
+        self.db = db
+
+    def save(self, item: dict):
+        validate_no_symlink(self.directory)
+        legacy = self.directory / (checked_id(item["id"]) + ".json")
+        if legacy.is_symlink() or legacy.with_suffix(".tmp").is_symlink():
+            raise ValueError("任务保存路径不可用")
+        self.db.upsert_group_task(item)
+
+
 class TaskManager:
     def __init__(self, directory=None):
-        self.directory = Path(directory or ROOT / "data/group-tasks")
-        self.store = RunStore(self.directory)
+        default_dir = ROOT / "data/group-tasks"
+        self.directory = Path(directory or default_dir)
+        self._is_default = is_default_location(directory, default_dir)
+        self.db = (
+            default_db()
+            if self._is_default
+            else StateDB(self.directory / "state.sqlite3", enforce_cross_store_fks=False)
+        )
+        self.store = _TaskRecordStore(self.directory, self.db)
         self.records, self.tasks, self.processes = {}, {}, {}
         self.submission_locks = WeakValueDictionary()
         self.process_trees, self.process_monitors = {}, {}
         self.slots = asyncio.Semaphore(2)
-        # Last kanban status mirrored per task; save() also records events, and
-        # each sync rewrites the whole board file, so only mirror real changes.
+        # Last kanban status mirrored per task; save() also records events,
+        # so only mirror real status transitions to the board.
         self._todo_synced = {}
         # Only the production manager may write to the real kanban board;
         # scratch directories (tests) must never leak fixtures onto it.
-        self._todo_sync_enabled = Path(self.directory).resolve() == (ROOT / "data/group-tasks").resolve()
+        self._todo_sync_enabled = self._is_default
         self.load()
 
+    def _validate_and_register(self, item, expected_id, *, recover_interrupted=False, from_legacy=False):
+        if not isinstance(item, dict):
+            return
+        body = TaskRequest.model_validate({k: item[k] for k in TaskRequest.model_fields if k in item}).model_dump(mode="json")
+        if item["id"] != checked_id(expected_id) or item.get("schema_version") != 1 or body["project_id"] != item["project_id"]:
+            return
+        if from_legacy and not self._is_default and recover_interrupted:
+            self.db.upsert_group_task(item)
+        if recover_interrupted and item["status"] in ACTIVE:
+            item.update(status="interrupted", error="服务已重启；任务未自动重发。", finished_at=now())
+            self.save(item, "interrupted", "服务重启，不自动重放任务", sync_board=False)
+        self.records[item["id"]] = item
+
     def load(self, *, recover_interrupted=False):
-        for path in self.directory.glob("*.json"):
-            try:
-                if path.is_symlink():
+        seen = set()
+        if self.db.exists():
+            for task_id, raw in self.db.list_group_tasks_raw():
+                seen.add(task_id)
+                try:
+                    item = json.loads(raw)
+                    self._validate_and_register(item, task_id, recover_interrupted=recover_interrupted)
+                except (ValueError, KeyError, TypeError, OSError, HTTPException):
                     continue
-                item = json.loads(path.read_text())
-                body = TaskRequest.model_validate({k: item[k] for k in TaskRequest.model_fields if k in item}).model_dump(mode="json")
-                if item["id"] != checked_id(path.stem) or item.get("schema_version") != 1 or body["project_id"] != item["project_id"]:
+        if self.directory.is_dir() and not self.directory.is_symlink():
+            for path in sorted(self.directory.glob("*.json")):
+                if path.is_symlink() or path.stem in seen:
                     continue
-                if recover_interrupted and item["status"] in ACTIVE:
-                    item.update(status="interrupted", error="服务已重启；任务未自动重发。", finished_at=now())
-                    self.save(item, "interrupted", "服务重启，不自动重放任务", sync_board=False)
-                self.records[item["id"]] = item
-            except (ValueError, KeyError, OSError, HTTPException):
-                continue
+                try:
+                    item = json.loads(path.read_text(encoding="utf-8"))
+                    seen.add(path.stem)
+                    self._validate_and_register(item, path.stem, recover_interrupted=recover_interrupted, from_legacy=True)
+                except (ValueError, KeyError, TypeError, OSError, HTTPException):
+                    continue
 
     def recover(self):
         # Called only after the API acquires its single-worker ownership lock.
@@ -513,7 +552,7 @@ class TaskManager:
                     raise unverified_dispatch("无法核对这次派发与项目群的关联。请查看原任务。")
                 return previous
             checkpoint = self.store.directory / (identifier + ".json")
-            if checkpoint.is_symlink() or checkpoint.exists():
+            if checkpoint.is_symlink() or checkpoint.exists() or self.db.has_group_task(identifier):
                 raise unverified_dispatch("原任务文件已保留，暂时无法核对。请在代码 Agent 中查看原任务。")
             submission = {"id": identifier, "client_request_id": receipt, "_dispatch_request_sha256": digest}
             return await self._admit(body, submission=submission, **options)

@@ -210,9 +210,10 @@ class PstackInstallFilesTests(unittest.TestCase):
             self._write_skill(src_name, f'---\nname: {src_name}\n---\nInstructions for {src_name}.')
         results = skill_library.install_pstack_files(self.fake_folder)
         self.assertTrue(len(results) >= 1)
-        # Verify tdd manifest
+        # Verify tdd manifest persisted in SQLite (no legacy manifest.json dual-write)
         installed_dir = Path(self.temp.name) / 'installed'
-        tdd_manifest = json.loads((installed_dir / 'pstack-tdd' / 'manifest.json').read_text())
+        self.assertFalse((installed_dir / 'pstack-tdd' / 'manifest.json').exists())
+        tdd_manifest = skill_library.get_skill('pstack-tdd')
         self.assertEqual(tdd_manifest['id'], 'pstack-tdd')
         self.assertIn('TDD Instructions', tdd_manifest['instructions'])
         self.assertNotIn('---', tdd_manifest['instructions'][:20])
@@ -230,6 +231,7 @@ class PstackInstallFilesTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             skill_library.install_pstack_files(self.fake_folder)
         self.assertEqual(skill_library.get_skill('pstack-tdd')['sha256'], original['sha256'])
+        self.assertIsNone(skill_library._db().get_skill_raw('pstack-unslop'))
         self.assertFalse((skill_library.DIRECTORY / 'pstack-unslop').exists())
 
     def test_symlink_in_skill_path_raises_409(self):

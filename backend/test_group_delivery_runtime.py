@@ -55,7 +55,7 @@ class RuntimeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.temp.cleanup()
 
     async def complete_worker(self, item):
-        durable = json.loads((self.tasks.directory / (item["id"] + ".json")).read_text())
+        durable = self.tasks.db.get_group_task(item["id"])
         self.assertEqual(durable["parent_job_id"], self.job["id"])
         item.update(status="complete", output="Actual worker output", exit_code=0)
         self.tasks.save(item)
@@ -162,7 +162,7 @@ class RuntimeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["task_id"], again["task_id"])
         self.assertEqual(create.await_count, 1)
         self.assertEqual(create.await_args.kwargs["parent_job_id"], self.job["id"])
-        durable = json.loads((self.muse.store.directory / (first["task_id"] + ".json")).read_text())
+        durable = self.muse.db.get_muse_task(first["task_id"])
         self.assertEqual(durable["parent_job_id"], self.job["id"])
         self.assertTrue(durable["sent"])
 
@@ -191,7 +191,7 @@ class RuntimeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('observe', commands)
         self.assertNotIn('submit', commands)
         self.assertEqual(child['background_observe_recoveries'], 1)
-        durable=json.loads((self.muse.store.directory/(child['id']+'.json')).read_text())
+        durable = self.muse.db.get_muse_task(child["id"])
         self.assertEqual(durable['background_observe_recoveries'], 1)
 
     async def test_background_observation_never_resumes_approval_unknown_or_user_stopped_work(self):
@@ -505,7 +505,7 @@ class RuntimeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["commands_observed"], 2)
         self.assertEqual(result["commands_omitted"], 0)
         child = self.tasks.records[result["task_id"]]
-        durable = json.loads((self.tasks.directory / (child["id"] + ".json")).read_text())
+        durable = self.tasks.db.get_group_task(child["id"])
         self.assertEqual(durable["commands"][0]["exit_code"], 2)
         self.assertEqual(durable["commands"][1]["output_sha256"], hashlib.sha256(b"PASS: shell smoke test").hexdigest())
 

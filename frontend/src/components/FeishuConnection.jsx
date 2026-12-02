@@ -6,15 +6,9 @@ import { groupApi } from '../group-api';
 import { useAdaptivePoll } from '../hooks/useAdaptivePoll';
 import { useProjects } from '../project-context';
 import { machineInfo, NEUTRAL_MACHINE } from '../machine';
+import { FeishuBindingPermissions, FeishuReceiptList, padLatin, selectFeishuReceipts, useFeishuChatDiscovery } from './FeishuShared';
 import { Icon } from './WorkbenchResults';
 import './FeishuConnection.css';
-
-const padLatin = (value, { before = false, after = false } = {}) => {
-  const text = String(value || '');
-  const leading = before && /^[A-Za-z0-9]/.test(text) ? ' ' : '';
-  const trailing = after && /[A-Za-z0-9]$/.test(text) ? ' ' : '';
-  return `${leading}${text}${trailing}`;
-};
 
 function BindingRoomSelect({ projectId, roomId, disabled, onChange }) {
   const [rooms, setRooms] = useState([]), [loading, setLoading] = useState(true), [error, setError] = useState('');
@@ -56,17 +50,7 @@ export function FeishuConfigurationForm({ draft, projects = [], chats = [], busy
           {binding.project_id && !projects.some((project) => project.id === binding.project_id) && <option value={binding.project_id}>{binding.project_id} · 项目待核对</option>}
           {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
         </select></label>{renderRoomSelect ? renderRoomSelect(binding, (room_id) => patch(index, { room_id }), index) : <label><span>ModelDesk 项目群</span><input aria-label={`飞书会话 ${index + 1} 项目群 ID`} value={binding.room_id} required onChange={(event) => patch(index, { room_id: event.target.value })} /></label>}</div>
-        <label className="connection-enabled"><input type="checkbox" checked={binding.natural_language_tasks} onChange={(event) => patch(index, { natural_language_tasks: event.target.checked })} /><span>直接用自然语言派发任务</span></label>
-        <p className="connection-help">单独发一条需求即可开始新任务。要修改自己的任务，回复它的回执或成果，写下修改要求。群聊中请 @机器人。</p>
-        <label className="connection-enabled"><input type="checkbox" checked={Boolean(binding.allow_all_groups)} onChange={(event) => patch(index, { allow_all_groups: event.target.checked })} /><span>允许此会话访问与切换全部 ModelDesk 项目群</span></label>
-        <p className="connection-help">开启后，在飞书发送 <code>/modeldesk groups</code> 查看所有项目群，<code>/modeldesk use 群名</code> 切换，或 <code>/modeldesk to 群名 任务</code> 直接派发。</p>
-        <label className="connection-enabled"><input type="checkbox" checked={Boolean(binding.push_group_results)} onChange={(event) => patch(index, { push_group_results: event.target.checked })} /><span>将本群在桌面端 / 自动化完成的成果自动推送到飞书</span></label>
-        <p className="connection-help">开启后，在本机桌面端或群聊自动化完成的新任务会自动推送摘要与附件到此飞书会话。</p>
-        <details className="feishu-binding-advanced"><summary>发起人限制与本机权限</summary>
-          <label><span>允许的用户 Open ID（可选）</span><textarea aria-label={`飞书会话 ${index + 1} 允许的用户`} rows={2} value={binding.sender_text ?? binding.allowed_sender_ids.join('\n')} placeholder="留空：允许此会话中的所有用户；每行一个 Open ID 可限制发起人" onChange={(event) => patch(index, { sender_text: event.target.value, allowed_sender_ids: feishuSenderIds(event.target.value) })} /></label>
-          <label className="connection-enabled"><input type="checkbox" checked={binding.allow_native} onChange={(event) => patch(index, { allow_native: event.target.checked })} /><span>允许此会话触发{machine.short}原生 Agent（如 Muse）</span></label>
-          <p className="connection-help">默认关闭。开启后，此会话中获准的用户可让任务操作本机原生应用；{padLatin(machine.short, { after: true })}仍需解锁并授予所需权限。代码合入保留审批。</p>
-        </details>
+        <FeishuBindingPermissions binding={binding} machine={machine} senderAriaLabel={`飞书会话 ${index + 1} 允许的用户`} onPatch={(change) => patch(index, change)} />
       </section>)}
       <button type="button" className="subtle-button" onClick={() => onChange({ ...draft, bindings: [...draft.bindings, feishuBinding()] })}><Icon name="plus" size={14} />允许一个飞书会话</button>
       <label className="connection-enabled"><input type="checkbox" checked={draft.enabled} onChange={(event) => onChange({ ...draft, enabled: event.target.checked })} /><span>启用飞书收发任务</span></label>
@@ -141,23 +125,12 @@ export function FeishuConnectionOverview({ connection, loading, error, notice, b
 }
 
 export function FeishuRecentReceipts({ recent = [], onOpenTodo }) {
-  const records = (Array.isArray(recent) ? recent : [])
-    .filter((item) => item && typeof item.id === 'string')
-    .sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || ''))).slice(0, 5);
-  const states = { received: '已接收指令', dispatching: '正在派发', monitoring: '正在等待任务', attention: '任务有待处理事项', delivered: '回传已确认', needs_attention: '收发需要处理', rejected: '指令已拒绝' };
-  const timeLabel = (value) => {
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  };
+  const records = selectFeishuReceipts(recent);
   return <details className="feishu-recent-receipts">
     <summary>最近指令与回传（{records.length}）</summary>
     <p>展示最近 5 条实际收发记录。任务执行结果与飞书回传分别记录；文件权限、大小或送达未确认等问题会保留在这里。</p>
     {onOpenTodo && Array.isArray(recent) && recent.some((item) => typeof item?.job_id === 'string' && item.job_id) && <button type="button" className="subtle-button" onClick={onOpenTodo}><Icon name="dashboard" size={15} />查看飞书任务</button>}
-    {!records.length ? <p>暂无指令回执。绑定并保存允许的会话后，可从飞书发送 /modeldesk 指令。</p> : <ol>{records.map((record) => <li key={record.id}>
-      <header><strong className={['attention', 'needs_attention', 'rejected'].includes(record.state) ? 'feishu-receipt-issue' : ''}>{states[record.state] || '状态待核对'}</strong><time dateTime={record.updated_at || record.created_at}>{timeLabel(record.updated_at || record.created_at)}</time></header>
-      {typeof record.reason === 'string' && record.reason && <p>{record.reason}</p>}
-      <div>{typeof record.chat_id === 'string' && record.chat_id && <code>飞书会话：{record.chat_id}</code>}{typeof record.job_id === 'string' && record.job_id && <code>关联任务：{record.job_id}</code>}</div>
-    </li>)}</ol>}
+    <FeishuReceiptList records={records} emptyText="暂无指令回执。绑定并保存允许的会话后，可从飞书发送 /modeldesk 指令。" />
   </details>;
 }
 
@@ -322,7 +295,7 @@ export default function FeishuConnection({ onOpenGroups, onOpenGroupRoom, onOpen
     conflict: previous.conflict ? {} : null,
   }));
   const [loadError, setLoadError] = useState('');
-  const [chats, setChats] = useState([]), [pageToken, setPageToken] = useState(null);
+  const { chats, pageToken, loadMore: loadMoreChats, reset: resetChats } = useFeishuChatDiscovery();
   const alive = useRef(true), secretRef = useRef(''), formAnchorRef = useRef(null);
   useEffect(() => { secretRef.current = draft?.app_secret || ''; }, [draft?.app_secret]);
   const reload = useCallback(async (initializeDraft = false) => {
@@ -399,7 +372,7 @@ export default function FeishuConnection({ onOpenGroups, onOpenGroupRoom, onOpen
       }
       if (!alive.current) return;
       setConnection((previous) => ({ ...previous, ...result, rooms: result.rooms ?? previous?.rooms }));
-      setEditor(savedEditor(result.config)); setChats([]); setPageToken(null);
+      setEditor(savedEditor(result.config)); resetChats();
       setNotice(editor.conflict ? '你的草稿已保存，其他窗口的修改已保留。' : '飞书设置已保存。请核对上方的实际连接状态，再从允许的飞书会话发送任务验证收发。');
       window.dispatchEvent(new Event('modeldesk-feishu-changed'));
     });
@@ -448,11 +421,8 @@ export default function FeishuConnection({ onOpenGroups, onOpenGroupRoom, onOpen
     await reload();
   });
   const discover = () => perform(async () => {
-    const result = await feishuApi.chats(pageToken);
-    if (!alive.current) return;
-    const items = Array.isArray(result.items) ? result.items.filter((item) => typeof item.chat_id === 'string') : [];
-    setChats((previous) => [...new Map([...previous, ...items].map((item) => [item.chat_id, item])).values()]);
-    setPageToken(result.has_more && typeof result.page_token === 'string' ? result.page_token : null);
+    const { items, aborted } = await loadMoreChats();
+    if (aborted || !alive.current) return;
     setNotice(items.length ? '已读取机器人可见的会话。仍需在下方选择或粘贴 Chat ID 并保存绑定。' : '暂未读取到会话。请把机器人加入目标群，或填写你已核对的 Chat ID。');
   });
   const unboundChats = (Array.isArray(connection?.observed_chats) ? connection.observed_chats : [])

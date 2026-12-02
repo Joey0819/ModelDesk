@@ -115,7 +115,7 @@ class CoordinationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delivery["validation"]["status"], "passed")
         self.assertTrue(delivery["reviews"][0]["independent_model"])
         self.assertEqual(delivery["artifact"]["version"], 1)
-        persisted = json.loads((Path(self.tmp.name) / (self.job["id"] + ".json")).read_text())
+        persisted = self.manager.db.get_workbench_job(self.job["id"])
         self.assertEqual(persisted["result"]["delivery"]["task_spec"]["goal"], self.job["prompt"])
         self.assertEqual(coordination.load_inputs(self.manager, self.job)["prompt"], self.job["prompt"])
 

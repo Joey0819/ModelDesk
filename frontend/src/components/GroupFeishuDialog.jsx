@@ -1,25 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { REMOTE_CLIENT } from '../api-base';
 import { feishuApi } from '../feishu-api';
-import {
-  feishuBinding,
-  feishuSenderIds,
-  roomFeishuSummary,
-  safeFeishuError,
-} from '../feishu-state';
+import { feishuBinding, roomFeishuSummary, safeFeishuError } from '../feishu-state';
+import { machineInfo, NEUTRAL_MACHINE } from '../machine';
 import { CopyTextButton } from './ConversationActions';
+import { FeishuBindingPermissions, FeishuReceiptList, selectFeishuReceipts, useFeishuChatDiscovery } from './FeishuShared';
 import { Icon } from './WorkbenchResults';
 import './GroupFeishuDialog.css';
-
-const RECEIPT_STATES = {
-  received: '已接收指令',
-  dispatching: '正在派发',
-  monitoring: '正在等待任务',
-  attention: '任务有待处理事项',
-  delivered: '回传已确认',
-  needs_attention: '收发需要处理',
-  rejected: '指令已拒绝',
-};
 
 const CONNECTION_LABELS = {
   connected: '长连接在线',
@@ -137,22 +124,23 @@ export function FeishuReuseChoices({ bindings, busy, onEnable }) {
   </section>;
 }
 
-function receiptTimeLabel(value) {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? ''
-    : date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-}
+const initialBindingDraft = (title = '') => feishuBinding({
+  name: title,
+  natural_language_tasks: true,
+});
 
 export default function GroupFeishuDialog({
   room,
   projectId,
   access,
   accessError,
+  status,
+  machine: machineProp,
   onRetry,
   onOpenFeishuSettings,
   onClose,
 }) {
+  const machine = machineProp || (status ? machineInfo(status) : NEUTRAL_MACHINE);
   const dialogRef = useRef(null);
   const aliveRef = useRef(true);
   const busyRef = useRef(false);
@@ -162,7 +150,6 @@ export default function GroupFeishuDialog({
   const datalistId = useId();
   const chatIdInputId = useId();
   const nameInputId = useId();
-  const senderInputId = useId();
 
   const [adminOpen, setAdminOpen] = useState(false);
   const [effectiveData, setLocalData] = useState(null);
@@ -171,18 +158,16 @@ export default function GroupFeishuDialog({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  const [chats, setChats] = useState([]);
-  const [pageToken, setPageToken] = useState(null);
+  const { chats, pageToken, loadMore: loadMoreChats } = useFeishuChatDiscovery();
   const [editingChatId, setEditingChatId] = useState(null);
-  const [chatId, setChatId] = useState('');
-  const [name, setName] = useState(room?.title || '');
-  const [naturalLanguageTasks, setNaturalLanguageTasks] = useState(true);
-  const [allowAllGroups, setAllowAllGroups] = useState(false);
-  const [pushGroupResults, setPushGroupResults] = useState(false);
-  const [senderText, setSenderText] = useState('');
-  const [allowNative, setAllowNative] = useState(false);
+  const [bindingDraft, setBindingDraft] = useState(() => initialBindingDraft(room?.title || ''));
   const [replaceExisting, setReplaceExisting] = useState(false);
   const [enableConnection, setEnableConnection] = useState(true);
+
+  const patchBinding = (change) => setBindingDraft((previous) => ({
+    ...previous,
+    ...(typeof change === 'function' ? change(previous) : change),
+  }));
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -285,7 +270,7 @@ export default function GroupFeishuDialog({
     return [...map.values()];
   }, [chats, effectiveData]);
 
-  const trimmedChatId = chatId.trim();
+  const trimmedChatId = bindingDraft.chat_id.trim();
   const existingOther = useMemo(() => {
     if (!trimmedChatId) return null;
     return allBindings.find((item) => (
@@ -306,16 +291,11 @@ export default function GroupFeishuDialog({
   }, [existingOther, roomsCatalog]);
 
   const roomReceipts = useMemo(() => {
-    const recent = Array.isArray(effectiveData?.recent) ? effectiveData.recent : [];
     const activeIds = new Set([
       ...summary.directBindings.map((item) => item.chat_id),
       ...summary.allGroupsBindings.map((item) => item.chat_id),
     ].filter(Boolean));
-    if (!activeIds.size) return [];
-    return recent
-      .filter((item) => item && typeof item.id === 'string' && activeIds.has(item.chat_id))
-      .sort((a, b) => String(b.updated_at || b.created_at || '').localeCompare(String(a.updated_at || a.created_at || '')))
-      .slice(0, 5);
+    return selectFeishuReceipts(effectiveData?.recent, { chatIds: activeIds });
   }, [effectiveData, summary.directBindings, summary.allGroupsBindings]);
 
   const requestClose = () => {
@@ -336,13 +316,7 @@ export default function GroupFeishuDialog({
 
   const resetForm = () => {
     setEditingChatId(null);
-    setChatId('');
-    setName(roomTitle);
-    setNaturalLanguageTasks(true);
-    setAllowAllGroups(false);
-    setPushGroupResults(false);
-    setSenderText('');
-    setAllowNative(false);
+    setBindingDraft(initialBindingDraft(roomTitle));
     setReplaceExisting(false);
   };
 
@@ -350,13 +324,7 @@ export default function GroupFeishuDialog({
     setError('');
     setNotice('');
     setEditingChatId(binding.chat_id);
-    setChatId(binding.chat_id);
-    setName(binding.name || roomTitle);
-    setNaturalLanguageTasks(binding.natural_language_tasks === true);
-    setAllowAllGroups(binding.allow_all_groups === true);
-    setPushGroupResults(binding.push_group_results === true);
-    setSenderText((binding.allowed_sender_ids || []).join('\n'));
-    setAllowNative(binding.allow_native === true);
+    setBindingDraft(feishuBinding({ ...binding, name: binding.name || roomTitle }));
     setReplaceExisting(false);
   };
 
@@ -401,11 +369,8 @@ export default function GroupFeishuDialog({
   };
 
   const discoverChats = () => runAction(async () => {
-    const result = await feishuApi.chats(pageToken);
-    if (!aliveRef.current) return;
-    const items = Array.isArray(result.items) ? result.items.filter((item) => typeof item.chat_id === 'string') : [];
-    setChats((previous) => [...new Map([...previous, ...items].map((item) => [item.chat_id, item])).values()]);
-    setPageToken(result.has_more && typeof result.page_token === 'string' ? result.page_token : null);
+    const { items, aborted } = await loadMoreChats();
+    if (aborted || !aliveRef.current) return;
     setNotice(items.length
       ? '已读取可用飞书会话，点击下方会话卡片即可填入 Chat ID。'
       : '暂未读取到飞书群聊。请先将机器人加入目标群或给机器人发一条消息，也可直接粘贴精确的 Chat ID。');
@@ -460,13 +425,13 @@ export default function GroupFeishuDialog({
     runAction(async () => {
       const nextData = await feishuApi.saveRoomBinding(roomId, {
         chat_id: trimmedChatId,
-        name: (name.trim() || roomTitle).slice(0, 100),
+        name: (bindingDraft.name.trim() || roomTitle).slice(0, 100),
         project_id: pid,
-        allowed_sender_ids: feishuSenderIds(senderText),
-        allow_native: allowNative,
-        natural_language_tasks: naturalLanguageTasks,
-        allow_all_groups: allowAllGroups,
-        push_group_results: pushGroupResults,
+        allowed_sender_ids: bindingDraft.allowed_sender_ids,
+        allow_native: bindingDraft.allow_native,
+        natural_language_tasks: bindingDraft.natural_language_tasks,
+        allow_all_groups: bindingDraft.allow_all_groups,
+        push_group_results: bindingDraft.push_group_results,
         replace_existing: Boolean(existingOther && replaceExisting),
         enable_connection: !config?.enabled ? enableConnection : false,
       });
@@ -606,10 +571,11 @@ export default function GroupFeishuDialog({
                         className={`group-feishu-pick-chip${trimmedChatId === item.chat_id ? ' selected' : ''}`}
                         disabled={busy}
                         onClick={() => {
-                          setChatId(item.chat_id);
+                          patchBinding((previous) => ({
+                            chat_id: item.chat_id,
+                            name: item.name || (previous.name.trim() ? previous.name : roomTitle),
+                          }));
                           setReplaceExisting(false);
-                          if (item.name) setName(item.name);
-                          else if (!name.trim()) setName(roomTitle);
                         }}
                       >
                         <span>{item.name || item.chat_id}</span>
@@ -633,7 +599,7 @@ export default function GroupFeishuDialog({
                       <label htmlFor={chatIdInputId}>飞书 Chat ID</label>
                       <input
                         id={chatIdInputId}
-                        value={chatId}
+                        value={bindingDraft.chat_id}
                         list={datalistId}
                         required
                         spellCheck={false}
@@ -641,10 +607,12 @@ export default function GroupFeishuDialog({
                         placeholder="oc_…（选择已读取的会话或粘贴精确 ID）"
                         onChange={(event) => {
                           const nextVal = event.target.value;
-                          setChatId(nextVal);
-                          setReplaceExisting(false);
                           const matched = quickPickChats.find((item) => item.chat_id === nextVal.trim());
-                          if (matched?.name) setName(matched.name);
+                          patchBinding({
+                            chat_id: nextVal,
+                            ...(matched?.name ? { name: matched.name } : {}),
+                          });
+                          setReplaceExisting(false);
                         }}
                       />
                     </div>
@@ -652,10 +620,10 @@ export default function GroupFeishuDialog({
                       <label htmlFor={nameInputId}>会话备注</label>
                       <input
                         id={nameInputId}
-                        value={name}
+                        value={bindingDraft.name}
                         maxLength={100}
                         placeholder={roomTitle}
-                        onChange={(event) => setName(event.target.value)}
+                        onChange={(event) => patchBinding({ name: event.target.value })}
                       />
                     </div>
                   </div>
@@ -691,57 +659,12 @@ export default function GroupFeishuDialog({
                     </div>
                   )}
 
-                  <div className="group-feishu-toggles">
-                    <label className="group-feishu-check">
-                      <input
-                        type="checkbox"
-                        checked={naturalLanguageTasks}
-                        onChange={(event) => setNaturalLanguageTasks(event.target.checked)}
-                      />
-                      <span>直接用自然语言派发任务</span>
-                    </label>
-                    <label className="group-feishu-check">
-                      <input
-                        type="checkbox"
-                        checked={allowAllGroups}
-                        onChange={(event) => setAllowAllGroups(event.target.checked)}
-                      />
-                      <span>允许此会话访问与切换全部 ModelDesk 项目群</span>
-                    </label>
-                    <label className="group-feishu-check">
-                      <input
-                        type="checkbox"
-                        checked={pushGroupResults}
-                        onChange={(event) => setPushGroupResults(event.target.checked)}
-                      />
-                      <span>将本群在桌面端 / 自动化完成的成果自动推送到飞书</span>
-                    </label>
-                  </div>
-
-                  <details className="group-feishu-advanced">
-                    <summary>发起人限制与本机权限</summary>
-                    <div className="group-feishu-advanced-body">
-                      <div className="group-feishu-field">
-                        <label htmlFor={senderInputId}>允许的用户 Open ID（可选）</label>
-                        <textarea
-                          id={senderInputId}
-                          rows={2}
-                          value={senderText}
-                          spellCheck={false}
-                          placeholder="留空：允许此会话中的所有用户；每行一个 ou_… 开头的 Open ID 可限制发起人"
-                          onChange={(event) => setSenderText(event.target.value)}
-                        />
-                      </div>
-                      <label className="group-feishu-check">
-                        <input
-                          type="checkbox"
-                          checked={allowNative}
-                          onChange={(event) => setAllowNative(event.target.checked)}
-                        />
-                        <span>允许此会话触发主机上的原生 Agent（如 Muse）</span>
-                      </label>
-                    </div>
-                  </details>
+                  <FeishuBindingPermissions
+                    binding={bindingDraft}
+                    machine={machine}
+                    variant="dialog"
+                    onPatch={patchBinding}
+                  />
 
                   {!config?.enabled && (
                     <label className="group-feishu-check group-feishu-enable-toggle">
@@ -768,31 +691,12 @@ export default function GroupFeishuDialog({
 
               <details className="group-feishu-receipts">
                 <summary>关联飞书会话的近期回执（{roomReceipts.length}）</summary>
-                {roomReceipts.length === 0 ? (
-                  <p className="group-feishu-hint">
-                    暂无与本群绑定的飞书指令回执。绑定并在线后，从飞书发送任务会在此记录实际收发状态。
-                  </p>
-                ) : (
-                  <ol>
-                    {roomReceipts.map((record) => (
-                      <li key={record.id}>
-                        <header>
-                          <strong className={['attention', 'needs_attention', 'rejected'].includes(record.state) ? 'issue' : ''}>
-                            {RECEIPT_STATES[record.state] || '状态待核对'}
-                          </strong>
-                          <time dateTime={record.updated_at || record.created_at}>
-                            {receiptTimeLabel(record.updated_at || record.created_at)}
-                          </time>
-                        </header>
-                        {typeof record.reason === 'string' && record.reason && <p>{record.reason}</p>}
-                        <div>
-                          {typeof record.chat_id === 'string' && record.chat_id && <code>飞书会话：{record.chat_id}</code>}
-                          {typeof record.job_id === 'string' && record.job_id && <code>关联任务：{record.job_id}</code>}
-                        </div>
-                      </li>
-                    ))}
-                  </ol>
-                )}
+                <FeishuReceiptList
+                  records={roomReceipts}
+                  emptyClassName="group-feishu-hint"
+                  emptyText="暂无与本群绑定的飞书指令回执。绑定并在线后，从飞书发送任务会在此记录实际收发状态。"
+                  issueClassName="issue"
+                />
               </details>
             </>
           ) : busy ? <p className="group-feishu-loading" role="status">正在读取飞书会话绑定…</p> : (

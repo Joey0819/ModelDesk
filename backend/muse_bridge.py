@@ -24,8 +24,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .dispatch_receipts import (direct_task_receipt, has_dispatch_receipt, replay_direct_task,
                                 start_agent_worker, unverified_dispatch)
-from .harness.store import RunStore, checked_id
+from .harness.store import checked_id
 from .platform_support import is_linux
+from .state_db import StateDB, default_db, is_default_location, validate_no_symlink
 from .workbench import now, public_error
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -369,10 +370,31 @@ def preserve_source_boundary(task):
     return task
 
 
+class _MuseRecordStore:
+    def __init__(self, directory: Path, db: StateDB):
+        self.directory = directory
+        self.db = db
+
+    def save(self, task: dict):
+        validate_no_symlink(self.directory)
+        legacy = self.directory / (checked_id(task["id"]) + ".json")
+        if legacy.is_symlink() or legacy.with_suffix(".tmp").is_symlink():
+            raise ValueError("Muse 任务保存路径不可用")
+        self.db.upsert_muse_task(task)
+
+
 class MuseManager:
     def __init__(self, directory=None, helper=None, *, poll_seconds=2, idle_seconds=12, allow_harness_fallback=False):
-        self.store = RunStore(directory or ROOT / "data/muse")
-        self._todo_sync_enabled = self.store.directory.resolve() == (ROOT / "data/muse").resolve()
+        default_dir = ROOT / "data/muse"
+        self.directory = Path(directory or default_dir)
+        self._is_default = is_default_location(directory, default_dir)
+        self.db = (
+            default_db()
+            if self._is_default
+            else StateDB(self.directory / "state.sqlite3", enforce_cross_store_fks=False)
+        )
+        self.store = _MuseRecordStore(self.directory, self.db)
+        self._todo_sync_enabled = self._is_default
         self._todo_synced = {}
         self.helper = Path(helper) if helper else ROOT / "desktop/bin/muse-bridge"
         self.records, self.tasks = {}, {}
@@ -421,41 +443,56 @@ class MuseManager:
         result.sort(key=lambda task: task["updated_at"], reverse=True)
         return result[:100]
 
-    def recover(self):
-        if not self.store.directory.exists():
+    def _recover_task(self, task, expected_id, *, from_legacy=False):
+        if not isinstance(task, dict):
             return
+        if checked_id(task["id"]) != expected_id or task["id"] != task["request_id"] or task.get("schema_version") != 1:
+            return
+        request = MuseTaskRequest.model_validate({key: task[key] for key in MuseTaskRequest.model_fields if key in task})
+        if task.get("project_id") != (str(request.project_id) if request.project_id else None) or task.get("room_id") != (str(request.room_id) if request.room_id else None):
+            return
+        if task["status"] not in STATES or not isinstance(task["events"], list) or not isinstance(task["response"], str):
+            return
+        for field in ["created_at", "updated_at"]:
+            if datetime.fromisoformat(task[field]).tzinfo is None:
+                raise ValueError("invalid time")
+        if task.get("thread_url") is not None and not valid_thread(task["thread_url"]):
+            return
+        if (task["status"] == "complete" and task.get("sent") is True
+                and task.get("completion_evidence") == "framed_assistant_reply"):
+            task["_native_resources"] = safe_native_resources(task.get("_native_resources"))
+        else:
+            task.pop("_native_resources", None)
+        if from_legacy and not self._is_default:
+            self.db.upsert_muse_task(task)
+        if task["status"] in ACTIVE:
+            task["interrupted_from"] = task["status"]
+            task.update(status="interrupted", uncertain=task.get("sent") is not False, remote_state="unknown" if task.get("sent") is not False else "not_sent",
+                        error="服务已重启，未自动重新发送。请先在 Muse 核对已有任务。", monitoring=False)
+            self.save(task, "recovered_without_replay", sync_board=False)
+        task = preserve_source_boundary(task)
+        self.records[task["id"]] = task
+
+    def recover(self):
         self._todo_synced.clear()
-        for path in self.store.directory.glob("*.json"):
-            try:
-                if path.is_symlink():
+        seen = set()
+        if self.db.exists():
+            for task_id, raw in self.db.list_muse_tasks_raw():
+                seen.add(task_id)
+                try:
+                    self._recover_task(json.loads(raw), task_id)
+                except (ValueError, TypeError, KeyError, OSError, HTTPException):
                     continue
-                task = json.loads(path.read_text())
-                if checked_id(task["id"]) != path.stem or task["id"] != task["request_id"] or task.get("schema_version") != 1:
+        if self.store.directory.is_dir() and not self.store.directory.is_symlink():
+            for path in sorted(self.store.directory.glob("*.json")):
+                if path.is_symlink() or path.stem in seen:
                     continue
-                request = MuseTaskRequest.model_validate({key: task[key] for key in MuseTaskRequest.model_fields if key in task})
-                if task.get("project_id") != (str(request.project_id) if request.project_id else None) or task.get("room_id") != (str(request.room_id) if request.room_id else None):
+                try:
+                    task = json.loads(path.read_text(encoding="utf-8"))
+                    seen.add(path.stem)
+                    self._recover_task(task, path.stem, from_legacy=True)
+                except (ValueError, TypeError, KeyError, OSError, HTTPException):
                     continue
-                if task["status"] not in STATES or not isinstance(task["events"], list) or not isinstance(task["response"], str):
-                    continue
-                for field in ["created_at", "updated_at"]:
-                    if datetime.fromisoformat(task[field]).tzinfo is None:
-                        raise ValueError("invalid time")
-                if task.get("thread_url") is not None and not valid_thread(task["thread_url"]):
-                    continue
-                if (task["status"] == "complete" and task.get("sent") is True
-                        and task.get("completion_evidence") == "framed_assistant_reply"):
-                    task["_native_resources"] = safe_native_resources(task.get("_native_resources"))
-                else:
-                    task.pop("_native_resources", None)
-                if task["status"] in ACTIVE:
-                    task["interrupted_from"] = task["status"]
-                    task.update(status="interrupted", uncertain=task.get("sent") is not False, remote_state="unknown" if task.get("sent") is not False else "not_sent",
-                                error="服务已重启，未自动重新发送。请先在 Muse 核对已有任务。", monitoring=False)
-                    self.save(task, "recovered_without_replay", sync_board=False)
-                task = preserve_source_boundary(task)
-                self.records[task["id"]] = task
-            except (ValueError, TypeError, KeyError, OSError, HTTPException):
-                continue
         if self._todo_sync_enabled:
             try:
                 from .todo_sync import backfill_room_tasks
@@ -574,7 +611,7 @@ class MuseManager:
                     raise unverified_dispatch("无法核对已有 Muse 派发记录，请在 Muse 查看原任务。")
                 return preserve_source_boundary(previous)
             checkpoint = self.store.directory / (identifier + ".json")
-            if checkpoint.is_symlink() or checkpoint.exists():
+            if checkpoint.is_symlink() or checkpoint.exists() or self.db.has_muse_task(identifier):
                 raise unverified_dispatch("无法核对已有 Muse 派发记录，请在 Muse 查看原任务。")
             body.update(client_request_id=str(request.client_request_id), _dispatch_request_sha256=digest)
         else:

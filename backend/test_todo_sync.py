@@ -13,12 +13,21 @@ _test_tmp = tempfile.mkdtemp(prefix="todo_sync_test_")
 _test_data_dir = Path(_test_tmp) / "data" / "todo"
 _test_data_dir.mkdir(parents=True, exist_ok=True)
 
-# Patch BOARD_FILE and DATA_DIR before importing todo_board
 import backend.todo_board as tb
 _original_board_file = tb.BOARD_FILE
 _original_data_dir = tb.DATA_DIR
-tb.BOARD_FILE = _test_data_dir / "board.json"
-tb.DATA_DIR = _test_data_dir
+
+
+def setUpModule():
+    tb.BOARD_FILE = _test_data_dir / "board.json"
+    tb.DATA_DIR = _test_data_dir
+
+
+def tearDownModule():
+    tb.BOARD_FILE = _original_board_file
+    tb.DATA_DIR = _original_data_dir
+    tb._cache = None
+    shutil.rmtree(_test_tmp, ignore_errors=True)
 
 
 def _reset_board():
@@ -26,6 +35,15 @@ def _reset_board():
     tb._cache = None
     if tb.BOARD_FILE.exists():
         tb.BOARD_FILE.unlink()
+    db_file = tb.BOARD_FILE.with_suffix(".sqlite3")
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(str(db_file) + suffix)
+        if candidate.exists():
+            candidate.unlink()
+
+
+def _all_tasks():
+    return tb._db().list_todo_tasks(include_archived=True)
 
 
 class TestStatusMapping(unittest.TestCase):
@@ -40,35 +58,35 @@ class TestStatusMapping(unittest.TestCase):
     def test_queued_maps_to_todo(self):
         from backend.todo_sync import sync_task
         sync_task("workbench", "job-1", title="Test", status="queued")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual(len(tasks), 1)
         self.assertEqual(tasks[0]["status"], "todo")
 
     def test_running_maps_to_doing(self):
         from backend.todo_sync import sync_task
         sync_task("workbench", "job-2", title="Test", status="running")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual(len(tasks), 1)
         self.assertEqual(tasks[0]["status"], "doing")
 
     def test_error_maps_to_blocked(self):
         from backend.todo_sync import sync_task
         sync_task("workbench", "job-3", title="Test", status="error")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual(len(tasks), 1)
         self.assertEqual(tasks[0]["status"], "blocked")
 
     def test_interrupted_maps_to_blocked(self):
         from backend.todo_sync import sync_task
         sync_task("workbench", "job-4", title="Test", status="interrupted")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual(len(tasks), 1)
         self.assertEqual(tasks[0]["status"], "blocked")
 
     def test_complete_maps_to_done(self):
         from backend.todo_sync import sync_task
         sync_task("workbench", "job-5", title="Test", status="complete")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual(len(tasks), 1)
         self.assertEqual(tasks[0]["status"], "done")
 
@@ -76,12 +94,12 @@ class TestStatusMapping(unittest.TestCase):
         from backend.todo_sync import sync_task
         # First create an active card
         sync_task("workbench", "job-6", title="Test", status="queued")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual(len(tasks), 1)
         self.assertFalse(tasks[0].get("archived", False))
         # Now cancel it
         sync_task("workbench", "job-6", title="Test", status="cancelled")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual(len(tasks), 1)
         self.assertTrue(tasks[0].get("archived", False))
 
@@ -99,7 +117,7 @@ class TestIdempotentUpsert(unittest.TestCase):
         from backend.todo_sync import sync_task
         sync_task("workbench", "job-dup", title="First", status="queued")
         sync_task("workbench", "job-dup", title="Updated", status="running")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         active = [t for t in tasks if not t.get("archived", False)]
         self.assertEqual(len(active), 1)
         self.assertEqual(active[0]["title"], "Updated")
@@ -109,7 +127,7 @@ class TestIdempotentUpsert(unittest.TestCase):
         from backend.todo_sync import sync_task
         sync_task("workbench", "same-id", title="WB", status="queued")
         sync_task("group", "same-id", title="Group", status="queued")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         active = [t for t in tasks if not t.get("archived", False)]
         self.assertEqual(len(active), 2)
 
@@ -147,11 +165,15 @@ class TestSchemaV1ToV2Migration(unittest.TestCase):
         }
         tb.BOARD_FILE.write_text(json.dumps(v1_data), encoding="utf-8")
         tb._cache = None  # Force reload
-        data = tb._load_board()
-        self.assertEqual(data["schema_version"], 2)
-        self.assertIsNone(data["tasks"][0].get("external_source"))
-        # Verify the migrated data is cached
-        self.assertEqual(tb._cache["schema_version"], 2)
+        tasks = tb.list_tasks(archived=True)
+        self.assertEqual(len(tasks), 1)
+        self.assertIsNone(tasks[0].get("external_source"))
+        self.assertEqual(tasks[0].get("status_mode"), "manual")
+        self.assertIsNone(tasks[0].get("room_id"))
+        # Verify migrated row persisted in SQLite
+        stored = tb._db().get_todo_task("aaa-bbb-ccc")
+        self.assertIsNotNone(stored)
+        self.assertIsNone(stored.get("external_source"))
 
 
 class TestSyncKeyIsNotClientWritable(unittest.TestCase):
@@ -230,22 +252,17 @@ class TestSyncFailureDoesNotAffectTaskSave(unittest.TestCase):
         with patch("backend.todo_sync.sync_task", side_effect=RuntimeError("sync boom")):
             # Should NOT raise
             jm.save(job)
-        # Verify the job was persisted
-        job_file = jm.directory / f"{job_id}.json"
-        self.assertTrue(job_file.exists())
+        # Verify the job was persisted in SQLite (no legacy JSON dual-write)
+        self.assertFalse((jm.directory / f"{job_id}.json").exists())
+        self.assertIsNotNone(jm.db.get_workbench_job(job_id))
 
     def test_group_tasks_save_succeeds_when_sync_raises(self):
         """Patch todo_sync.sync_task to raise; assert TaskManager.save still works."""
         import uuid as _uuid
         from backend.group_tasks import TaskManager
-        from backend.harness.store import RunStore
         store_dir = Path(_test_tmp) / "group_test"
         store_dir.mkdir(parents=True, exist_ok=True)
-        store = RunStore(store_dir)
-        tm = TaskManager.__new__(TaskManager)
-        tm.directory = store_dir
-        tm.store = store
-        tm.records = {}
+        tm = TaskManager(store_dir)
         # Scratch-directory managers skip syncing; force it on to test the guard.
         tm._todo_sync_enabled = True
         tm._todo_synced = {}
@@ -267,9 +284,8 @@ class TestSyncFailureDoesNotAffectTaskSave(unittest.TestCase):
         import uuid as _uuid
         from backend.workbench import JobManager
         from backend.group_tasks import TaskManager
-        from backend.harness.store import RunStore
 
-        before = json.loads(tb.BOARD_FILE.read_text(encoding="utf-8"))["tasks"] if tb.BOARD_FILE.exists() else []
+        before = _all_tasks()
 
         jm = JobManager(Path(_test_tmp) / "isolation_wb")
         job = {"id": str(_uuid.uuid4()), "status": "queued", "prompt": "ISOLATION_FIXTURE",
@@ -286,7 +302,7 @@ class TestSyncFailureDoesNotAffectTaskSave(unittest.TestCase):
         tm.records[item["id"]] = item
         tm.save(item)
 
-        after = json.loads(tb.BOARD_FILE.read_text(encoding="utf-8"))["tasks"] if tb.BOARD_FILE.exists() else []
+        after = _all_tasks()
         titles = [t.get("title") for t in after]
         self.assertNotIn("ISOLATION_FIXTURE", titles)
         self.assertEqual(len(after), len(before))
@@ -339,10 +355,10 @@ class TestArchiveTask(unittest.TestCase):
     def test_archive_existing(self):
         from backend.todo_sync import sync_task, archive_task
         sync_task("group", "g-1", title="G1", status="queued")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual(len([t for t in tasks if not t.get("archived")]), 1)
         archive_task("group", "g-1")
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual(len([t for t in tasks if not t.get("archived")]), 0)
 
     def test_archive_nonexistent_is_safe(self):
@@ -363,14 +379,10 @@ class TestChildSubstepSyncSuppression(unittest.TestCase):
     def test_group_tasks_skips_parent_owned_child_but_syncs_manual_handoff(self):
         import uuid as _uuid
         from backend.group_tasks import TaskManager
-        from backend.harness.store import RunStore
 
         store_dir = Path(_test_tmp) / f"group_child_{_uuid.uuid4().hex[:8]}"
         store_dir.mkdir(parents=True, exist_ok=True)
-        tm = TaskManager.__new__(TaskManager)
-        tm.directory = store_dir
-        tm.store = RunStore(store_dir)
-        tm.records = {}
+        tm = TaskManager(store_dir)
         tm._todo_sync_enabled = True
         tm._todo_synced = {}
 
@@ -385,7 +397,7 @@ class TestChildSubstepSyncSuppression(unittest.TestCase):
         }
         tm.save(child)
         tm.save(manual)
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual([t["external_source"]["task_id"] for t in tasks], [manual["id"]])
 
     def test_muse_skips_parent_owned_child_but_syncs_standalone(self):
@@ -406,7 +418,7 @@ class TestChildSubstepSyncSuppression(unittest.TestCase):
         }
         mm.save(child)
         mm.save(standalone)
-        tasks = tb._load_board()["tasks"]
+        tasks = _all_tasks()
         self.assertEqual([t["external_source"]["task_id"] for t in tasks], [standalone["id"]])
 
     def test_backfill_room_tasks_skips_child_records_and_keeps_standalone(self):
@@ -434,7 +446,7 @@ class TestChildSubstepSyncSuppression(unittest.TestCase):
                 stand_m: {"id": stand_m, "status": "complete", "prompt": "Standalone M", "project_id": project_id,
                           "room_id": room_id, "created_at": "2026-01-01T00:00:01+00:00"},
             })
-        ids = {(t["external_source"]["platform"], t["external_source"]["task_id"]) for t in tb._load_board()["tasks"]}
+        ids = {(t["external_source"]["platform"], t["external_source"]["task_id"]) for t in _all_tasks()}
         self.assertEqual(ids, {("group", manual_g), ("muse", stand_m)})
 
 

@@ -9,6 +9,8 @@ import threading
 import uuid
 from weakref import WeakValueDictionary
 from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -17,7 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from . import workbench
 from .coordination import ContinueRequest
 from .harness.models import TeamRequest
-from .harness.store import RunStore, checked_id
+from .harness.store import checked_id
+from .state_db import StateDB, default_db, is_default_location, validate_no_symlink
 from .task_context import is_composer_task
 
 router = APIRouter(prefix="/api/groups", tags=["project-groups"])
@@ -129,12 +132,23 @@ def team_revision(snapshot):
 
 class RoomStore:
     def __init__(self, directory=None):
-        self.atomic = RunStore(directory or workbench.PROJECT / "data/groups")
+        default_dir = workbench.PROJECT / "data/groups"
+        self.directory = Path(directory or default_dir)
+        self.atomic = SimpleNamespace(directory=self.directory)
+        self._is_default = is_default_location(directory, default_dir)
+        self.db = (
+            default_db()
+            if self._is_default
+            else StateDB(self.directory / "state.sqlite3", enforce_cross_store_fks=False)
+        )
         self.lock = threading.RLock()
         self.submission_locks = WeakValueDictionary()
 
     def exists(self, identifier):
-        path = self.atomic.directory / (checked_id(identifier) + ".json")
+        identifier = checked_id(identifier)
+        if self.db.exists() and self.db.has_group_room(identifier):
+            return True
+        path = self.directory / (identifier + ".json")
         return path.exists() or path.is_symlink()
 
     def get(self, identifier, project_id=None):
@@ -144,33 +158,51 @@ class RoomStore:
             raise HTTPException(403, "项目群不属于当前项目")
         return room
 
+    def _validate_room(self, identifier, value):
+        if not isinstance(value, dict):
+            raise ValueError("Invalid room payload")
+        request = RoomRequest.model_validate({key: value[key] for key in RoomRequest.model_fields}).model_dump(mode="json")
+        snapshot = value["team_snapshot"]
+        team = TeamRequest.model_validate({key: snapshot[key] for key in TeamRequest.model_fields if key in snapshot}).model_dump(mode="json")
+        if value["id"] != identifier or value.get("schema_version") != 1 or team["project_id"] != request["project_id"] or snapshot["id"] != request["team_id"]:
+            raise ValueError("Invalid room identity")
+        for field in ["created_at", "updated_at"]:
+            if datetime.fromisoformat(value[field]).tzinfo is None:
+                raise ValueError("Invalid room timestamp")
+        return {**request, "team_snapshot": copy.deepcopy(snapshot), "team_revision": team_revision(snapshot), **{key: value[key] for key in ["id", "schema_version", "created_at", "updated_at"]}}
+
     def _load(self, identifier):
         identifier = checked_id(identifier)
-        path = self.atomic.directory / (identifier + ".json")
         try:
-            if self.atomic.directory.is_symlink() or path.is_symlink():
+            validate_no_symlink(self.directory)
+            raw = self.db.get_group_room_raw(identifier) if self.db.exists() else None
+            if raw is not None:
+                return self._validate_room(identifier, json.loads(raw))
+            path = self.directory / (identifier + ".json")
+            if path.is_symlink():
                 raise ValueError("Invalid room path")
-            value = json.loads(path.read_text())
-            request = RoomRequest.model_validate({key: value[key] for key in RoomRequest.model_fields}).model_dump(mode="json")
-            snapshot = value["team_snapshot"]
-            team = TeamRequest.model_validate({key: snapshot[key] for key in TeamRequest.model_fields if key in snapshot}).model_dump(mode="json")
-            if value["id"] != identifier or value.get("schema_version") != 1 or team["project_id"] != request["project_id"] or snapshot["id"] != request["team_id"]:
-                raise ValueError("Invalid room identity")
-            for field in ["created_at", "updated_at"]:
-                if datetime.fromisoformat(value[field]).tzinfo is None:
-                    raise ValueError("Invalid room timestamp")
+            value = json.loads(path.read_text(encoding="utf-8"))
+            validated = self._validate_room(identifier, value)
+            if not self._is_default:
+                self.db.upsert_group_room(value)
+            return validated
         except FileNotFoundError as error:
             raise HTTPException(404, "项目群不存在") from error
         except (ValueError, TypeError, KeyError, OSError) as error:
             raise HTTPException(409, "项目群记录无法读取，原文件已保留") from error
-        return {**request, "team_snapshot": copy.deepcopy(snapshot), "team_revision": team_revision(snapshot), **{key: value[key] for key in ["id", "schema_version", "created_at", "updated_at"]}}
 
     def save(self, value):
         with self.lock:
-            path = self.atomic.directory / (checked_id(value["id"]) + ".json")
-            if self.atomic.directory.is_symlink() or path.is_symlink() or path.with_suffix(".tmp").is_symlink():
-                raise HTTPException(409, "项目群保存路径无效")
-            self.atomic.save(value)
+            identifier = checked_id(value["id"])
+            path = self.directory / (identifier + ".json")
+            try:
+                validate_no_symlink(self.directory)
+                validate_no_symlink(self.db.path, check_sidecars=True)
+                if path.is_symlink() or path.with_suffix(".tmp").is_symlink():
+                    raise ValueError("Invalid room path")
+                self.db.upsert_group_room(value)
+            except (ValueError, OSError) as error:
+                raise HTTPException(409, "项目群保存路径无效") from error
 
     def touch(self, identifier, project_id, updated_at):
         """Record activity against the latest room without rewriting a frozen roster."""
@@ -190,11 +222,27 @@ class RoomStore:
 
     def _rooms(self):
         values = []
-        for path in self.atomic.directory.glob("*.json"):
-            try:
-                values.append(self._load(path.stem))
-            except HTTPException:
-                continue
+        seen = set()
+        try:
+            validate_no_symlink(self.directory)
+        except ValueError:
+            return []
+        if self.db.exists():
+            for room_id, raw in self.db.list_group_rooms_raw():
+                seen.add(room_id)
+                try:
+                    values.append(self._validate_room(checked_id(room_id), json.loads(raw)))
+                except (ValueError, TypeError, KeyError, HTTPException):
+                    continue
+        if self.directory.is_dir():
+            for path in self.directory.glob("*.json"):
+                if path.stem in seen:
+                    continue
+                try:
+                    values.append(self._load(path.stem))
+                    seen.add(path.stem)
+                except HTTPException:
+                    continue
         return sorted(values, key=lambda item: (item["updated_at"], item["id"]), reverse=True)
 
     def create(self, request, teams):
@@ -227,10 +275,18 @@ class RoomStore:
                 reason = guard(room)
                 if reason:
                     raise HTTPException(409, reason)
-            path = self.atomic.directory / (checked_id(identifier) + ".json")
+            room_id = checked_id(identifier)
+            path = self.directory / (room_id + ".json")
             if path.is_symlink():
                 raise HTTPException(409, "项目群保存路径无效")
-            path.unlink()
+            try:
+                validate_no_symlink(self.db.path, check_sidecars=True)
+            except ValueError as error:
+                raise HTTPException(409, "项目群保存路径无效") from error
+            if self.db.exists():
+                self.db.delete_group_room(room_id)
+            if path.exists():
+                path.unlink()
             return {"removed": True}
 
 

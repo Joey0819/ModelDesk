@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
 from . import workbench
+from .state_db import StateDB, default_db, is_default_location, validate_no_symlink
 
 router = APIRouter(prefix="/api/workbench/projects", tags=["projects"])
 SCOPES = Literal["working", "staged", "last_commit", "branch", "selected"]
@@ -163,28 +164,60 @@ def excerpt(text, anchor, remaining):
 
 class ProjectStore:
     def __init__(self, directory=None):
-        self.directory = Path(directory or workbench.PROJECT / "data/projects")
+        default_dir = workbench.PROJECT / "data/projects"
+        self.directory = Path(directory or default_dir)
         self.lock = threading.RLock()
+        self._is_default = is_default_location(directory, default_dir)
+        self.db = (
+            default_db()
+            if self._is_default
+            else StateDB(self.directory / "state.sqlite3", enforce_cross_store_fks=False)
+        )
 
     def initialize(self):
+        validate_no_symlink(self.directory)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        (self.directory / "snapshots").mkdir(exist_ok=True, mode=0o700)
+        snapshots_dir = self.directory / "snapshots"
+        if snapshots_dir.is_symlink():
+            raise ValueError("快照目录路径无效")
+        snapshots_dir.mkdir(exist_ok=True, mode=0o700)
+
+    def _legacy_fallback_or_import(self, *, write=False):
+        validate_no_symlink(self.directory)
+        if self.db.exists():
+            return None
+        legacy = self.directory / "registry.json"
+        if legacy.is_symlink():
+            raise ValueError("项目登记文件路径无效")
+        if legacy.is_file():
+            if self._is_default and not write:
+                return json.loads(legacy.read_text(encoding="utf-8"))
+            self.db.import_legacy_projects(legacy)
+        return None
 
     def read_registry(self):
-        self.initialize()
-        path = self.directory / "registry.json"
-        return json.loads(path.read_text()) if path.exists() else {}
+        with self.lock:
+            fallback = self._legacy_fallback_or_import(write=False)
+            if fallback is not None:
+                return fallback
+            return self.db.list_projects()
 
     def save(self, path, data):
+        """Atomic 0o600 JSON write for immutable code-review snapshots."""
         self.initialize()
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        target = Path(path)
+        validate_no_symlink(target)
+        temporary = target.with_suffix(".tmp")
+        if temporary.is_symlink():
+            raise ValueError("快照临时路径无效")
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.chmod(0o600)
-        temporary.replace(path)
+        temporary.replace(target)
 
     def register(self, name, path=None, project_id=None, description="", instructions=""):
         with self.lock:
-            registry = self.read_registry()
+            self._legacy_fallback_or_import(write=True)
+            registry = self.db.list_projects()
             if project_id and project_id not in registry:
                 raise HTTPException(404, "项目未登记")
             identifier = project_id or str(uuid.uuid4())
@@ -208,8 +241,7 @@ class ProjectStore:
             if any(item["path"] == str(root) and item["id"] != project_id for item in registry.values()):
                 raise ValueError("该项目路径已登记")
             item = {"id": identifier, "name": name.strip(), "path": str(root), "managed": managed, "description": description, "instructions": instructions, "folders": previous.get("folders", []), "created_at": previous.get("created_at", workbench.now()), "updated_at": workbench.now()}
-            registry[identifier] = item
-            self.save(self.directory / "registry.json", registry)
+            self.db.upsert_project(item)
             return item
 
     def add_folder(self, project_id, path, name=None):
@@ -220,7 +252,7 @@ class ProjectStore:
         if any(excluded(part) for part in root.parts):
             raise ValueError("不能登记凭据或缓存目录")
         with self.lock:
-            registry = self.read_registry()
+            self._legacy_fallback_or_import(write=True)
             project = self.get(project_id)
             folders = project.get("folders", [])
             existing = next((item for item in folders if item["path"] == str(root)), None)
@@ -230,8 +262,8 @@ class ProjectStore:
                 raise ValueError("每个项目最多登记 20 个资料目录")
             item = {"id": str(uuid.uuid4()), "name": name or root.name, "path": str(root), "created_at": workbench.now(), "status": "available"}
             project["folders"] = [*folders, item]
-            registry[project_id] = project
-            self.save(self.directory / "registry.json", registry)
+            project["updated_at"] = workbench.now()
+            self.db.upsert_project(project)
             return item
 
     def folder(self, project_id, folder_id):
@@ -243,9 +275,11 @@ class ProjectStore:
     def remove_folder(self, project_id, folder_id):
         self.folder(project_id, folder_id)
         with self.lock:
-            registry = self.read_registry()
-            registry[project_id]["folders"] = [item for item in registry[project_id].get("folders", []) if item["id"] != folder_id]
-            self.save(self.directory / "registry.json", registry)
+            self._legacy_fallback_or_import(write=True)
+            project = self.get(project_id)
+            project["folders"] = [item for item in project.get("folders", []) if item["id"] != folder_id]
+            project["updated_at"] = workbench.now()
+            self.db.upsert_project(project)
         return {"removed": True, "files_deleted": False}
 
     def get(self, identifier):
@@ -257,11 +291,9 @@ class ProjectStore:
 
     def remove(self, identifier):
         with self.lock:
-            registry = self.read_registry()
-            if identifier not in registry:
+            self._legacy_fallback_or_import(write=True)
+            if not self.db.delete_project(identifier):
                 raise HTTPException(404, "项目未登记")
-            del registry[identifier]
-            self.save(self.directory / "registry.json", registry)
         return {"removed": True, "files_deleted": False}
 
     def detail(self, identifier):

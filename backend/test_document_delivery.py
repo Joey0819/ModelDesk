@@ -239,7 +239,7 @@ class DocumentDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delivery["status"], "partial")
         self.assertEqual(delivery["validation"]["status"], "needs_revision")
         self.assertFalse(next(item["met"] for item in delivery["validation"]["mechanical_checks"] if item["requirement_id"] == "document-html"))
-        persisted = json.loads((manager.directory / (job["id"] + ".json")).read_text())
+        persisted = manager.db.get_workbench_job(job["id"])
         self.assertEqual(persisted["result"]["delivery"]["status"], "partial")
         self.assertEqual(persisted["result"]["delivery"]["versions"][0]["source_html"], raw_html)
         entry, raw = self.store.read(job, delivery["documents"][0]["id"])

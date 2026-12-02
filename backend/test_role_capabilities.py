@@ -85,12 +85,21 @@ class SkillsTests(unittest.TestCase):
         self.assertIn('Original brief',value);self.assertNotIn('Changed brief',value)
 
     def test_tamper_symlink_and_path_escape_rejected(self):
-        with self.assertRaises(HTTPException):skill_library.get_skill('../outside')
-        skill_library.put_skill('writer','Writer','content')
-        path=Path(self.tmp.name)/'writer/manifest.json';d=json.loads(path.read_text());d['instructions']='tampered';path.write_text(json.dumps(d))
-        with self.assertRaises(HTTPException):skill_library.get_skill('writer')
-        path.unlink();path.symlink_to('/tmp/nonexistent')
-        with self.assertRaises(HTTPException):skill_library.get_skill('writer')
+        with self.assertRaises(HTTPException): skill_library.get_skill('../outside')
+        skill_library.put_skill('writer', 'Writer', 'content')
+        db = skill_library._db()
+        with db.connect(write=True) as conn:
+            d = json.loads(conn.execute("SELECT payload_json FROM skills WHERE id = ?", ("writer",)).fetchone()[0])
+            d['instructions'] = 'tampered'
+            conn.execute("UPDATE skills SET payload_json = ? WHERE id = ?", (json.dumps(d), "writer"))
+        with self.assertRaises(HTTPException) as tampered:
+            skill_library.get_skill('writer')
+        self.assertEqual(tampered.exception.status_code, 409)
+        link = Path(self.tmp.name) / 'linked-skill'
+        link.symlink_to('/tmp/nonexistent')
+        with self.assertRaises(HTTPException) as linked:
+            skill_library.get_skill('linked-skill')
+        self.assertEqual(linked.exception.status_code, 409)
 
     def test_missing_skill_and_runtime_binding_are_explicit(self):
         with self.assertRaises(HTTPException):skill_library.skill_prompt(['missing'])

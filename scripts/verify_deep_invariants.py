@@ -3,12 +3,14 @@
 
 Verifies five structural invariants without mutating anything under data/:
   (a) 0 unprojected complete-vs-partial/blocked contradictions via public_job_summary
-      across data/workbench/*.json;
-  (b) 0 active duplicate/contradicting child-run Todo cards after in-memory
+      across live workbench jobs (data/modeldesk.sqlite3 when present, else data/workbench/*.json);
+  (b) 0 active duplicate/contradicting child-run Todo cards after in-memory/scratch
       repair_workbench_delivery_cards simulation;
-  (c) SQLite WAL + PRAGMA foreign_key_check clean on fresh and opened store copies;
-  (d) list_jobs() serialized payload over data/workbench/*.json < 200 KB with 0 _-keys;
-  (e) checkpoint bytes written / final job bytes < 3.0x when replaying a 58-event delivery run.
+  (c) SQLite WAL + PRAGMA foreign_key_check clean + orphan FK rejection across StateDB
+      (modeldesk.sqlite3), RoutineStore, FeishuStore, and RemoteStore;
+  (d) list_jobs() serialized payload over live workbench jobs < 200 KB with 0 _-keys;
+  (e) SQLite WAL/DB checkpoint bytes written / final job bytes < 3.0x when replaying
+      a 58-event delivery run.
 
 Usage:
     .venv/bin/python scripts/verify_deep_invariants.py
@@ -30,14 +32,25 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend import execution_store, group_delivery, todo_board, workbench
+from backend import group_delivery, todo_board, workbench
 from backend.feishu_store import FeishuStore
 from backend.remote_access import RemoteStore
 from backend.routine_store import RoutineStore
+from backend.state_db import StateDB
 
 DATA_DIR = REPO_ROOT / "data"
 MAX_LIST_JOBS_BYTES = 200 * 1024
 MAX_WRITE_AMPLIFICATION = 3.0
+
+
+def _copy_sqlite_bundle(src_db: Path, dst_db: Path) -> None:
+    """Copy a SQLite DB and any WAL/SHM sidecars into scratch without touching src."""
+    dst_db.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_db, dst_db)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(str(src_db) + suffix)
+        if sidecar.is_file() and not sidecar.is_symlink():
+            shutil.copy2(sidecar, Path(str(dst_db) + suffix))
 
 
 def _load_json_dir(directory: Path) -> dict[str, dict]:
@@ -54,6 +67,32 @@ def _load_json_dir(directory: Path) -> dict[str, dict]:
         if isinstance(payload, dict) and isinstance(payload.get("id"), str) and payload["id"]:
             records[payload["id"]] = payload
     return records
+
+
+def _load_live_state() -> tuple[dict[str, dict], list[dict], dict[str, dict], dict[str, dict], str]:
+    """Read live state from data/modeldesk.sqlite3 when present, else legacy JSON dirs."""
+    db_src = DATA_DIR / "modeldesk.sqlite3"
+    if db_src.is_file() and not db_src.is_symlink():
+        with tempfile.TemporaryDirectory(prefix="verify_live_read_") as tmp:
+            dst = Path(tmp) / "modeldesk.sqlite3"
+            _copy_sqlite_bundle(db_src, dst)
+            db = StateDB(dst, enforce_cross_store_fks=True)
+            jobs = {item["id"]: item for item in db.list_workbench_jobs() if isinstance(item.get("id"), str)}
+            tasks = db.list_todo_tasks(include_archived=True)
+            group_records = {item["id"]: item for item in db.list_group_tasks() if isinstance(item.get("id"), str)}
+            muse_records = {item["id"]: item for item in db.list_muse_tasks() if isinstance(item.get("id"), str)}
+        return jobs, tasks, group_records, muse_records, "sqlite"
+
+    jobs = _load_json_dir(DATA_DIR / "workbench")
+    board_src = DATA_DIR / "todo" / "board.json"
+    if board_src.is_file() and not board_src.is_symlink():
+        raw_board = json.loads(board_src.read_text(encoding="utf-8"))
+        tasks = raw_board.get("tasks", [])
+    else:
+        tasks = []
+    group_records = _load_json_dir(DATA_DIR / "group-tasks")
+    muse_records = _load_json_dir(DATA_DIR / "muse")
+    return jobs, tasks, group_records, muse_records, "json"
 
 
 def _count_underscore_keys(value) -> int:
@@ -154,16 +193,12 @@ def _active_standalone_cards(tasks: list[dict], group_records: dict[str, dict], 
     return found
 
 
-def verify_todo_dedup(jobs: dict[str, dict]) -> dict:
-    board_src = DATA_DIR / "todo" / "board.json"
-    group_records = _load_json_dir(DATA_DIR / "group-tasks")
-    muse_records = _load_json_dir(DATA_DIR / "muse")
-    if board_src.is_file() and not board_src.is_symlink():
-        raw_board = json.loads(board_src.read_text(encoding="utf-8"))
-    else:
-        raw_board = {"schema_version": todo_board.SCHEMA_VERSION, "tasks": []}
-
-    before_tasks = raw_board.get("tasks", [])
+def verify_todo_dedup(
+    jobs: dict[str, dict],
+    before_tasks: list[dict],
+    group_records: dict[str, dict],
+    muse_records: dict[str, dict],
+) -> dict:
     before_child = _active_child_cards(before_tasks, jobs, group_records, muse_records)
     before_standalone = _active_standalone_cards(before_tasks, group_records, muse_records)
 
@@ -171,19 +206,26 @@ def verify_todo_dedup(jobs: dict[str, dict]) -> dict:
         scratch_dir = Path(tmp) / "todo"
         scratch_dir.mkdir(parents=True, exist_ok=True)
         scratch_board = scratch_dir / "board.json"
-        scratch_board.write_text(json.dumps(raw_board, ensure_ascii=False), encoding="utf-8")
+        scratch_db = StateDB(scratch_board.with_suffix(".sqlite3"), enforce_cross_store_fks=False)
+        with scratch_db.connect(write=True) as conn:
+            for task in before_tasks:
+                scratch_db.upsert_todo_task(task, conn=conn)
+            for item in group_records.values():
+                scratch_db.upsert_group_task(item, conn=conn)
+            for item in muse_records.values():
+                scratch_db.upsert_muse_task(item, conn=conn)
         with (
             patch.object(todo_board, "DATA_DIR", scratch_dir),
             patch.object(todo_board, "BOARD_FILE", scratch_board),
             patch.object(todo_board, "_cache", None),
-            patch.object(todo_board, "GROUP_TASKS_DIR", DATA_DIR / "group-tasks"),
-            patch.object(todo_board, "MUSE_TASKS_DIR", DATA_DIR / "muse"),
+            patch.object(todo_board, "GROUP_TASKS_DIR", Path(tmp) / "empty-group-tasks"),
+            patch.object(todo_board, "MUSE_TASKS_DIR", Path(tmp) / "empty-muse"),
         ):
             todo_board.repair_workbench_delivery_cards(jobs)
-            repaired_once = json.loads(scratch_board.read_text(encoding="utf-8"))["tasks"]
+            repaired_once = todo_board._db().list_todo_tasks(include_archived=True)
             # Second pass must be idempotent.
             todo_board.repair_workbench_delivery_cards(jobs)
-            repaired_twice = json.loads(scratch_board.read_text(encoding="utf-8"))["tasks"]
+            repaired_twice = todo_board._db().list_todo_tasks(include_archived=True)
 
     after_child = _active_child_cards(repaired_once, jobs, group_records, muse_records)
     after_standalone = _active_standalone_cards(repaired_once, group_records, muse_records)
@@ -209,11 +251,65 @@ def _check_store_pragmas(conn: sqlite3.Connection) -> tuple[str, int, int]:
     return journal_mode, foreign_keys, fk_errors
 
 
+def _verify_state_db_orphan_rejection(db: StateDB) -> bool:
+    ts = "2026-12-02T00:00:00+00:00"
+    orphan_project = str(uuid.uuid4())
+    orphan_room = str(uuid.uuid4())
+    rejected = 0
+    for op in (
+        lambda: db.upsert_group_room({
+            "id": str(uuid.uuid4()), "project_id": orphan_project, "team_id": str(uuid.uuid4()),
+            "title": "Orphan room", "updated_at": ts,
+        }),
+        lambda: db.upsert_todo_task({
+            "id": str(uuid.uuid4()), "project_id": orphan_project, "room_id": None,
+            "status": "todo", "position": 0, "archived": False, "updated_at": ts,
+        }),
+        lambda: db.upsert_todo_task({
+            "id": str(uuid.uuid4()), "project_id": None, "room_id": orphan_room,
+            "status": "todo", "position": 0, "archived": False, "updated_at": ts,
+        }),
+        lambda: db.upsert_workbench_job({
+            "id": str(uuid.uuid4()), "project_id": orphan_project, "mode": "chat",
+            "status": "queued", "created_at": ts, "updated_at": ts,
+        }),
+    ):
+        try:
+            op()
+        except sqlite3.IntegrityError:
+            rejected += 1
+    return rejected == 4
+
+
 def verify_sqlite_stores() -> dict:
     results = {}
     all_ok = True
     with tempfile.TemporaryDirectory(prefix="verify_sqlite_") as tmp:
         root = Path(tmp)
+
+        # 0. Fresh StateDB (modeldesk.sqlite3) + WAL + FK + orphan FK rejection
+        s_fresh = StateDB(root / "fresh_modeldesk.sqlite3", enforce_cross_store_fks=True)
+        ts = "2026-12-02T00:00:00+00:00"
+        pid, rid = str(uuid.uuid4()), str(uuid.uuid4())
+        s_fresh.upsert_project({"id": pid, "name": "Audit", "path": str(root), "managed": True, "updated_at": ts})
+        s_fresh.upsert_group_room({
+            "id": rid, "project_id": pid, "team_id": str(uuid.uuid4()),
+            "title": "Audit room", "schema_version": 1, "team_snapshot": {"members": []},
+            "created_at": ts, "updated_at": ts,
+        })
+        s_fresh.upsert_todo_task({
+            "id": str(uuid.uuid4()), "project_id": pid, "room_id": rid,
+            "status": "todo", "position": 0, "archived": False, "updated_at": ts,
+        })
+        with s_fresh.connect(write=False) as conn:
+            jm, fk, fkc = _check_store_pragmas(conn)
+        fk_enforced = _verify_state_db_orphan_rejection(s_fresh)
+        ok = jm == "wal" and fk == 1 and fkc == 0 and fk_enforced
+        all_ok = all_ok and ok
+        results["state_db_fresh"] = {
+            "ok": ok, "journal_mode": jm, "foreign_keys": fk,
+            "fk_violations": fkc, "fk_enforced": fk_enforced,
+        }
 
         # 1. Fresh RoutineStore + FK enforcement check
         r_fresh = RoutineStore(root / "fresh_routines.sqlite3")
@@ -263,35 +359,45 @@ def verify_sqlite_stores() -> dict:
 
         # 4. Read-only copies of real data/*.sqlite3 opened through each store
         for label, src, opener in [
+            ("state_db_data_copy", DATA_DIR / "modeldesk.sqlite3", "state_db"),
             ("routine_store_data_copy", DATA_DIR / "routines.sqlite3", "routine"),
             ("feishu_store_data_copy", DATA_DIR / "feishu" / "receipts.sqlite3", "feishu"),
             ("remote_store_data_copy", DATA_DIR / "remote-access" / "auth.sqlite3", "remote"),
         ]:
             if not src.is_file() or src.is_symlink():
                 continue
-            if opener == "routine":
+            fk_enforced_copy = None
+            if opener == "state_db":
+                dst = root / "copy_modeldesk.sqlite3"
+                _copy_sqlite_bundle(src, dst)
+                store = StateDB(dst, enforce_cross_store_fks=True)
+                with store.connect(write=False) as conn:
+                    jm, fk, fkc = _check_store_pragmas(conn)
+                fk_enforced_copy = _verify_state_db_orphan_rejection(store)
+            elif opener == "routine":
                 dst = root / "copy_routines.sqlite3"
-                shutil.copy2(src, dst)
+                _copy_sqlite_bundle(src, dst)
                 store = RoutineStore(dst)
                 with store._connect() as conn:
                     jm, fk, fkc = _check_store_pragmas(conn)
             elif opener == "feishu":
                 sub = root / "copy_feishu"
-                sub.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, sub / "receipts.sqlite3")
+                _copy_sqlite_bundle(src, sub / "receipts.sqlite3")
                 store = FeishuStore(sub)
                 with store.db() as conn:
                     jm, fk, fkc = _check_store_pragmas(conn)
             else:
                 sub = root / "copy_remote"
-                sub.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, sub / "auth.sqlite3")
+                _copy_sqlite_bundle(src, sub / "auth.sqlite3")
                 store = RemoteStore(sub)
                 with store.db() as conn:
                     jm, fk, fkc = _check_store_pragmas(conn)
-            ok = jm == "wal" and fk == 1 and fkc == 0
+            ok = jm == "wal" and fk == 1 and fkc == 0 and (fk_enforced_copy is not False)
             all_ok = all_ok and ok
-            results[label] = {"ok": ok, "journal_mode": jm, "foreign_keys": fk, "fk_violations": fkc}
+            entry = {"ok": ok, "journal_mode": jm, "foreign_keys": fk, "fk_violations": fkc}
+            if fk_enforced_copy is not None:
+                entry["fk_enforced"] = fk_enforced_copy
+            results[label] = entry
 
     return {"ok": all_ok, "stores": results}
 
@@ -344,7 +450,7 @@ def verify_list_jobs_payload(jobs: dict[str, dict]) -> dict:
 
 
 def _build_58_event_snapshots(jobs: dict[str, dict]) -> tuple[list[dict], str]:
-    """Use a real 58-delivery-event run from data/workbench if present; else build a realistic 58-event run."""
+    """Use a real 58-delivery-event run from live workbench if present; else build a realistic 58-event run."""
     candidates = []
     for job in jobs.values():
         del_events = [e for e in job.get("events", []) if isinstance(e, dict) and e.get("type") == "delivery" and isinstance(e.get("delivery"), dict)]
@@ -365,7 +471,7 @@ def _build_58_event_snapshots(jobs: dict[str, dict]) -> tuple[list[dict], str]:
                 snap["status"] = "working"
         if snapshots[-1].get("status") not in {"complete", "partial", "blocked"}:
             snapshots[-1]["status"] = "complete"
-        return snapshots, f"data/workbench/{source_id[:8]}"
+        return snapshots, f"workbench/{source_id[:8]}"
 
     # Fallback synthetic 58-event delivery run
     snapshots = []
@@ -452,17 +558,32 @@ def verify_replay_write_amplification(jobs: dict[str, dict]) -> dict:
     baseline_final_bytes = len(json.dumps(baseline_job, ensure_ascii=False, allow_nan=False).encode("utf-8"))
     before_amp = baseline_written / baseline_final_bytes
 
-    # Run actual production code path (group_delivery.progress + JobManager.emit/save) in a scratch dir.
-    write_sizes: list[int] = []
-    real_save_checkpoint = execution_store.save_checkpoint
-
-    def counting_save_checkpoint(directory, identifier, value):
-        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        write_sizes.append(len(encoded))
-        return real_save_checkpoint(directory, identifier, value)
+    # Run actual production SQLite code path (group_delivery.progress + JobManager.emit/save) in scratch dir.
+    payload_write_sizes: list[int] = []
+    sqlite_disk_deltas: list[int] = []
 
     with tempfile.TemporaryDirectory(prefix="verify_replay_") as tmp:
         mgr = workbench.JobManager(Path(tmp) / "workbench")
+        mgr.db.initialize()
+        db_path = mgr.db.path
+        wal_path = Path(str(db_path) + "-wal")
+
+        def _sqlite_sizes() -> tuple[int, int]:
+            return (
+                db_path.stat().st_size if db_path.exists() else 0,
+                wal_path.stat().st_size if wal_path.exists() else 0,
+            )
+
+        real_persist = mgr._persist_job
+
+        def counting_persist(identifier, value):
+            db_before, wal_before = _sqlite_sizes()
+            payload_bytes = real_persist(identifier, value)
+            db_after, wal_after = _sqlite_sizes()
+            payload_write_sizes.append(payload_bytes)
+            sqlite_disk_deltas.append(max(0, db_after - db_before) + max(0, wal_after - wal_before))
+            return payload_bytes
+
         job_id = str(uuid.uuid4())
         ts = "2026-12-02T00:00:00+00:00"
         job = {
@@ -486,7 +607,7 @@ def verify_replay_write_amplification(jobs: dict[str, dict]) -> dict:
         mgr.jobs[job_id] = job
         mgr.wakeups[job_id] = asyncio.Event()
 
-        with patch.object(execution_store, "save_checkpoint", side_effect=counting_save_checkpoint):
+        with patch.object(mgr, "_persist_job", side_effect=counting_persist):
             mgr.save(job, sync_board=False)
             job["status"] = "running"
             mgr.emit(job, "started", sync_board=False, mode="group")
@@ -497,9 +618,9 @@ def verify_replay_write_amplification(jobs: dict[str, dict]) -> dict:
             job["result"] = result
             mgr.emit(job, "complete", sync_board=False, result=result)
 
-        persisted_path = mgr.directory / f"{job_id}.json"
-        final_bytes = persisted_path.stat().st_size
-        persisted = json.loads(persisted_path.read_text(encoding="utf-8"))
+        no_json_dual_write = not (mgr.directory / f"{job_id}.json").exists()
+        persisted = mgr.db.get_workbench_job(job_id)
+        final_bytes = len(json.dumps(persisted, ensure_ascii=False, allow_nan=False).encode("utf-8"))
 
     # Verify delta replay fidelity and absence of transient cache key.
     emitted_deliveries = [e["delivery"] for e in persisted["events"] if e.get("type") == "delivery"]
@@ -510,13 +631,16 @@ def verify_replay_write_amplification(jobs: dict[str, dict]) -> dict:
     replay_matches = replayed == snapshots[-1]
     no_transient_key = "_last_delivery_emit" not in persisted
 
-    total_written = sum(write_sizes)
+    payload_written = sum(payload_write_sizes)
+    sqlite_written = sum(sqlite_disk_deltas)
+    total_written = max(payload_written, sqlite_written)
     amplification = total_written / final_bytes if final_bytes else 0.0
     passed = (
         len(emitted_deliveries) == 58
         and all_have_status
         and replay_matches
         and no_transient_key
+        and no_json_dual_write
         and amplification < MAX_WRITE_AMPLIFICATION
     )
     return {
@@ -526,33 +650,37 @@ def verify_replay_write_amplification(jobs: dict[str, dict]) -> dict:
         "before_final_bytes": baseline_final_bytes,
         "before_total_written_bytes": baseline_written,
         "before_amplification": round(before_amp, 2),
-        "after_checkpoint_writes": len(write_sizes),
+        "after_checkpoint_writes": len(payload_write_sizes),
         "after_final_bytes": final_bytes,
+        "after_payload_written_bytes": payload_written,
+        "after_sqlite_db_wal_written_bytes": sqlite_written,
         "after_total_written_bytes": total_written,
         "after_amplification": round(amplification, 2),
         "delta_replay_matches": replay_matches,
         "all_delivery_events_have_status": all_have_status,
         "no_transient_key_persisted": no_transient_key,
+        "no_json_dual_write": no_json_dual_write,
     }
 
 
 def main() -> int:
     as_json = "--json" in sys.argv
-    jobs = _load_json_dir(DATA_DIR / "workbench")
+    jobs, todo_tasks, group_records, muse_records, data_source = _load_live_state()
     report = {
+        "data_source": data_source,
         "outcome_projection": verify_outcome_projection(jobs),
-        "todo_dedup": verify_todo_dedup(jobs),
+        "todo_dedup": verify_todo_dedup(jobs, todo_tasks, group_records, muse_records),
         "sqlite_stores": verify_sqlite_stores(),
         "list_jobs_payload": verify_list_jobs_payload(jobs),
         "replay_write_amplification": verify_replay_write_amplification(jobs),
     }
-    all_ok = all(section["ok"] for section in report.values())
+    all_ok = all(section["ok"] for key, section in report.items() if isinstance(section, dict))
     report["ok"] = all_ok
 
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print("=== ModelDesk Deep Invariants Audit ===")
+        print(f"=== ModelDesk Deep Invariants Audit (source={data_source}) ===")
         a = report["outcome_projection"]
         print(
             f"[{'PASS' if a['ok'] else 'FAIL'}] (a) Outcome projection: "
@@ -569,6 +697,7 @@ def main() -> int:
         c = report["sqlite_stores"]
         store_summary = ", ".join(
             f"{name}={info['journal_mode']}/fk={info['foreign_keys']}/err={info['fk_violations']}"
+            + (f"/orphan_rej={info['fk_enforced']}" if "fk_enforced" in info else "")
             for name, info in c["stores"].items()
         )
         print(f"[{'PASS' if c['ok'] else 'FAIL'}] (c) SQLite WAL & FK: {store_summary}")
@@ -583,8 +712,9 @@ def main() -> int:
         print(
             f"[{'PASS' if e['ok'] else 'FAIL'}] (e) 58-event delivery replay ({e['fixture_source']}): "
             f"{e['before_amplification']}x ({e['before_total_written_bytes'] // 1024} KB / {e['before_final_bytes'] // 1024} KB) -> "
-            f"{e['after_amplification']}x ({e['after_total_written_bytes'] // 1024} KB / {e['after_final_bytes'] // 1024} KB, "
-            f"writes={e['after_checkpoint_writes']}, replay_exact={e['delta_replay_matches']})"
+            f"{e['after_amplification']}x (sqlite={e['after_sqlite_db_wal_written_bytes'] // 1024} KB, "
+            f"payload={e['after_payload_written_bytes'] // 1024} KB / {e['after_final_bytes'] // 1024} KB, "
+            f"writes={e['after_checkpoint_writes']}, replay_exact={e['delta_replay_matches']}, no_json={e['no_json_dual_write']})"
         )
         print(f"Overall: {'PASS' if all_ok else 'FAIL'}")
 

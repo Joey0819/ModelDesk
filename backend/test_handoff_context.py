@@ -94,7 +94,7 @@ class HandoffContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt["prompt_sha256"], hashlib.sha256(sent.encode()).hexdigest())
         self.assertEqual(native["handoff"]["sources"], receipt["sources"])
         self.assertTrue(all(step.get("input_context") for step in delivery["steps"]))
-        saved = json.loads((self.manager.directory / (self.job["id"] + ".json")).read_text())
+        saved = self.manager.db.get_workbench_job(self.job["id"])
         self.assertEqual(saved["result"]["delivery"]["steps"][-1]["input_context"], receipt)
 
     async def test_resume_keeps_exact_dispatch_and_does_not_repeat_predecessors(self):

@@ -189,7 +189,9 @@ const state = {
     configured: false,
     status: 'not_configured',
     activatedRoomId: null,
+    revision: 1,
     config: {
+      edit_revision: 'fixture-rev-1',
       app_id: '',
       has_app_secret: false,
       enabled: true,
@@ -468,8 +470,10 @@ async function transport(route) {
       const body = request.postDataJSON();
       state.feishu.configured = Boolean(body.app_id);
       state.feishu.status = 'connected';
+      state.feishu.revision += 1;
       state.feishu.config = {
         ...state.feishu.config,
+        edit_revision: `fixture-rev-${state.feishu.revision}`,
         app_id: body.app_id,
         has_app_secret: Boolean(body.app_secret || state.feishu.config.has_app_secret),
         enabled: body.enabled !== false,

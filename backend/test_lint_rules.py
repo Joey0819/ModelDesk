@@ -468,7 +468,8 @@ class TestR6StorageAndDto(unittest.TestCase):
         self.assertEqual(len(viols), 3, f"Expected all 3 bare json.dump writes flagged, got: {viols}")
         self.assertTrue(all("backend/unsafe.py:" in v for v in viols))
 
-    def test_legacy_storage_py_exempt_and_atomic_write_passes(self):
+    def test_zero_exemptions_rejects_storage_py_and_atomic_write_passes(self):
+        self.assertEqual(lint_rules.R6_ATOMIC_JSON_EXEMPT_FILES, frozenset())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pkg = root / "backend"
@@ -492,7 +493,8 @@ class TestR6StorageAndDto(unittest.TestCase):
             """))
             with patch.object(lint_rules, "REPO_ROOT", root):
                 viols = lint_rules.check_r6()
-        self.assertEqual(viols, [])
+        self.assertEqual(len(viols), 1, f"Re-added non-atomic backend/storage.py must be caught, got: {viols}")
+        self.assertIn("backend/storage.py:4", viols[0])
 
     def test_pre_fix_list_jobs_leaking_underscore_keys_flagged(self):
         with tempfile.TemporaryDirectory() as tmp:

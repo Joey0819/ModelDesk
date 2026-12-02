@@ -525,12 +525,13 @@ class TodoBoardTests(unittest.IsolatedAsyncioTestCase):
                      source("missing cancelled", "archived"), source("archived", "blocked"),
                      source("preserved", "blocked", project_id=project, room_id=room),
                      source("preserved", "review"), source("following", "blocked")]
+            from backend.state_db import StateDB
             with (patch.object(todo_board, "MAX_ACTIVE_TASKS", 3),
-                  patch.object(todo_board, "_save_board", wraps=todo_board._save_board) as save):
+                  patch.object(StateDB, "upsert_todo_task", wraps=StateDB.upsert_todo_task, autospec=True) as save):
                 self.assertEqual(todo_board.backfill_external_tasks(batch), 5)
-                save.assert_called_once()
+                self.assertEqual(save.call_count, 5)
                 self.assertEqual(todo_board.backfill_external_tasks(batch), 0)
-                save.assert_called_once()
+                self.assertEqual(save.call_count, 5)
 
             todo_board._cache = None
             listed = (await client.get("/api/todo", params={"archived": True})).json()
@@ -567,7 +568,8 @@ class TodoBoardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(moved.status_code, 200, moved.text)
 
                 job["status"] = "complete"
-                with (patch.object(todo_board, "_save_board", side_effect=OSError("temporary board write failure")),
+                from backend.state_db import StateDB
+                with (patch.object(StateDB, "upsert_todo_task", side_effect=OSError("temporary board write failure")),
                       self.assertLogs("backend.todo_sync", "ERROR")):
                     jobs.save(job)
                 archived_response = await client.delete(path)
@@ -664,21 +666,21 @@ class TodoBoardTests(unittest.IsolatedAsyncioTestCase):
             lst = (await client.get("/api/todo")).json()
             self.assertEqual(len(lst), 1)
 
-        # Patch save_json to raise OSError on next call
-        original_save_json = todo_board.save_json
+        # Patch StateDB.upsert_todo_task to raise OSError on next call
+        from backend.state_db import StateDB
         call_count = 0
 
-        def failing_save_json(target, value):
+        def failing_upsert(self_db, task, *, conn=None):
             nonlocal call_count
             call_count += 1
             raise OSError("Simulated disk failure")
 
-        with patch.object(todo_board, "save_json", side_effect=failing_save_json):
+        with patch.object(StateDB, "upsert_todo_task", side_effect=failing_upsert, autospec=True):
             async with await self._client() as client:
                 resp = await client.post("/api/todo", json={"title": "写盘失败的任务"})
                 self.assertEqual(resp.status_code, 500)
 
-        # After failed write: memory must NOT contain the new task
+        # After failed write: SQLite must NOT contain the new task
         async with await self._client() as client:
             lst = (await client.get("/api/todo")).json()
             titles = [t["title"] for t in lst]
@@ -686,21 +688,24 @@ class TodoBoardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(lst), 1)
             self.assertEqual(lst[0]["title"], "正常任务")
 
-        # Disk must also still have only 1 task
-        raw = json.loads(self.board_file.read_text(encoding="utf-8"))
-        self.assertEqual(len(raw["tasks"]), 1)
-        self.assertEqual(raw["tasks"][0]["title"], "正常任务")
+        # Direct SQLite check must also still have only 1 task
+        persisted = todo_board._db().list_todo_tasks(include_archived=True)
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(persisted[0]["title"], "正常任务")
 
     # --- Persistence verification ---
 
     async def test_data_persisted_to_disk(self):
         async with await self._client() as client:
             await client.post("/api/todo", json={"title": "持久化测试"})
-        # Read from disk directly
-        raw = json.loads(self.board_file.read_text(encoding="utf-8"))
-        self.assertEqual(len(raw["tasks"]), 1)
-        self.assertEqual(raw["tasks"][0]["title"], "持久化测试")
-        self.assertEqual(raw["schema_version"], 2)
+        # Persisted directly in SQLite (no JSON dual-write) with 0o600 perms
+        self.assertFalse(self.board_file.exists())
+        db = todo_board._db()
+        self.assertTrue(db.path.is_file())
+        self.assertEqual(db.path.stat().st_mode & 0o777, 0o600)
+        persisted = db.list_todo_tasks(include_archived=True)
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(persisted[0]["title"], "持久化测试")
 
     async def test_repair_archives_child_group_and_muse_cards_without_touching_standalone(self):
         from backend.todo_sync import sync_task
@@ -749,7 +754,7 @@ class TodoBoardTests(unittest.IsolatedAsyncioTestCase):
         ):
             todo_board.repair_workbench_delivery_cards(jobs)
 
-        all_cards = todo_board._load_board()["tasks"]
+        all_cards = todo_board._db().list_todo_tasks(include_archived=True)
         self.assertEqual(len(all_cards), 5)  # Non-destructive soft-archive.
         by_key = {(c["external_source"]["platform"], c["external_source"]["task_id"]): c for c in all_cards}
         self.assertTrue(by_key[("group", child_group_id)]["archived"])

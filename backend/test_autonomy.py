@@ -88,7 +88,7 @@ class AutonomyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(autonomy.completion_problem(self.job))
         no_media.assert_not_awaited()
         no_native.assert_not_awaited()
-        saved = json.loads((self.manager.directory / (self.job["id"] + ".json")).read_text())
+        saved = self.manager.db.get_workbench_job(self.job["id"])
         self.assertEqual(saved["autonomy"]["attempts"], 1)
 
     async def test_file_packaging_retry_calls_no_model_or_agent(self):

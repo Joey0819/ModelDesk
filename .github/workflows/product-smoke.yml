@@ -95,6 +95,9 @@ jobs:
             exit 1
           fi
 
+      - name: Install Chromium for offline document checks
+        run: .venv/bin/python -m playwright install --with-deps chromium
+
       - name: Test document delivery, Feishu, Skills, task board and Fleet
         run: |
           .venv/bin/python -m unittest -v \

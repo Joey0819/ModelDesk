@@ -17,6 +17,12 @@ ModelDesk 把项目资料、协作成员和交付文件保存在同一处。统�
 
 **两个窗口同时改飞书权限时**，从 **Agent 与连接 → 飞书远程** 完成最后一次保存。若两边为同一会话填了不同的允许用户，点 **保留草稿并重试** 后可以核对冲突。要用自己的值，先复制输入，载入最新值后粘回同一会话再保存。要用另一窗口的值，直接载入并保存。在 2.32.4 的项目群弹窗里，点 **保存当前群飞书绑定** 会直接写入最后提交的权限。 [查看冲突提示与两种保留方式](docs/FEISHU-SETUP.md#两个窗口同时修改飞书权限)
 
+### 架构与可靠性升级（统一 SQLite 状态库、真实状态投影与低开销轮询）
+
+- **统一 WAL + 外键 SQLite 状态库（`data/modeldesk.sqlite3`）**：通过纯标准库模块 [`backend/state_db.py`](backend/state_db.py) 将项目、平台资源与项目记忆、项目群、任务看板、工作台任务、群 Agent 任务、Muse 任务和已安装 Skills 共 8 类核心存储统一迁移至单库事务式 SQLite（开启 `PRAGMA journal_mode=WAL` 与 `PRAGMA foreign_keys=ON`），并同步为既有的 `routines.sqlite3`、`feishu/receipts.sqlite3` 与 `remote-access/auth.sqlite3` 启用 WAL 与外键检查，替代原先分散的文件级 JSON 锁；提供确定性迁移与校验入口 `StateDB.migrate_data_dir()`。
+- **真实交付状态与精简接口负载**：工作台 API 通过 `canonical_outcome_status()` 与 `public_job_summary()` 剥离所有 `_` 内部快照字段与重型事件数组（100 条历史列表由 ~7.5 MB 降至 < 200 KB，0 内部键泄漏），前端侧栏、项目中心与运行监控统一按 `outcome_status` 显示「已完成 / 部分完成 / 受阻」，消除部分或受阻交付被误标为「已完成」的问题；交付进度事件改为浅层增量并节流检查点落盘（写入放大 < 3×）；自动派发的子步骤（含 `parent_job_id`）不再重复同步为顶层看板卡片。
+- **解耦、精简与源码门禁（R1–R6）**：打破后端延迟导入环，将全 AST Tarjan 强连通分量上限收紧至 ≤ 40（`backend/**/*.py`）与 ≤ 36（`backend/*.py`），在纯叶模块 [`backend/member_capabilities.py`](backend/member_capabilities.py) 前置校验角色能力，并通过 [`scripts/lint_rules.py`](scripts/lint_rules.py) 新增 **R5**（SCC 棘轮）与 **R6**（禁止裸写 JSON、零豁免，并校验任务列表不泄漏内部键）；删除无调用者的上游遗留 `/api/conversations*` 路由与 `backend/storage.py`；移除 `MissionWorkspace` 中重复挂载的 `<GroupWorkspace>`，抽取 [`FeishuShared.jsx`](frontend/src/components/FeishuShared.jsx) 统一全局与群内飞书权限/回执/会话发现组件，收敛 `localStorage` 键模式（35 → 21），并将空闲后台轮询按页面可见性自适应降至 < 10 次/分钟。
+
 ### 目标驱动与自改进的群聊自动化（2.29）
 
 1. 打开已有项目群，点 **群聊自动化 → AI 访谈设计**（或直接 **新建例程**；窄屏从右上角 **更多** 进入）。先说清最终想要的成果目标，再用大白话或语音口述平时做法；助手会先复述确认方案并一次追问一个隐性判断（来源冲突信谁、何时停下来问人、待补信息怎么跟进），不会急着执行。
@@ -50,7 +56,7 @@ ModelDesk 基于 [Karpathy 的 LLM Council](https://github.com/karpathy/llm-coun
 ## 从项目群开始 / Quick start
 
 1. **创建项目**：添加图片、文件，或关联本地文件夹。代码执行需要关联一个已有提交且工作区干净的 Git 仓库。
-2. **设置团队**：从「协作任务 → 自动协作」进入，点「新建组」，可套用文章、视频或代码分工模板并修改角色。也可打开「Agent 与连接 → 项目 Agent → 成员与分工」，选择统筹者，为成员设置名称、类型与职责。需要 Grok 或其他模型时，先到「模型连接 / API Key」添加连接。
+2. **设置团队**：从「项目群聊」进入，点「新建组」，可套用文章、视频或代码分工模板并修改角色（也可从「协作任务」顶部的快捷入口直接前往项目群自动协作）。或在「Agent 与连接 → 项目 Agent → 成员与分工」选择统筹者，为成员设置名称、类型与职责。需要 Grok 或其他模型时，先到「模型连接 / API Key」添加连接。
 3. **描述成果**：保存协作组并新建项目群；修改已有群时，保存后点击「应用到当前群聊」。打开输入框上方的「任务设置」，选择「自动完成」，在「成果形式」选择「按要求自动」「仅文字」「图文并茂」或「视频成果」；「生成设置」可选配图数量、生成工具并查看实际生图能力。
 4. **自动协作**：发送完整的交付要求。统筹模型把需求转为验收项与依赖计划；独立步骤并行执行，后续成员接收前置实际成果。Harness 按需求调用可用生图模型或 Muse，校验文件、组装正文并逐项审查。时间线显示任务、失败与缺失项；右侧呈现正文、实际配图和视频播放器。只想交流时切换「仅讨论」；也保留 @ 单个 Agent 的手动派发入口。
 5. **审阅与交付**：可直接要求“生成 Word 和 PDF，采用报告版式”，或在「任务设置 → 交付文件」中选择格式与版式。完成后在右侧下载实际文件；已有成果也可点「导出」生成 Word、PDF 或独立 HTML。仍支持复制、Markdown、单份媒体和 ZIP 成果包。代码补丁需通过独立审查和人工合入审批。
@@ -65,7 +71,7 @@ ModelDesk 基于 [Karpathy 的 LLM Council](https://github.com/karpathy/llm-coun
 - 「文章」和「紧凑」版式把已完成成品的任务编号移入元数据。读者打开 Word、PDF 或 HTML 会先看到标题与正文。需要运行信息时选「报告」版式，未完成的文件仍显示缺少的内容。
 - 需要外部 Agent 统筹文字任务时，在「项目 Agent → 成员与分工」配置 MCP 成员的规划工具，在「统筹成员（Ruler）」选中它，再选择负责编辑与验收的 LLM。文档成员可交回 UTF-8 文本文件，平台回读并核对 SHA-256 后再提供下载。代码、图片和视频任务仍可使用模型统筹。可用 `.venv/bin/python -m scripts.qualified_mcp_demo` 启动本机参考服务。 [参考工具](scripts/qualified_mcp_demo.py)
 - 在「任务看板」点「查看成果」可直接打开已保存的 Agent 输出与补丁。未完整交付时点「查看记录」查看现有输出。后台收件箱可打开对应任务；飞书机器人可把校验过的正文作为附件回复到原消息。
-- 仓库有四条源码 lint 规则，分别检查平台相关文案、带有效期的忽略注释、函数返回元组的长度和规则文档的一致性。可运行 `python3 -m unittest backend.test_lint_rules` 测试检测器，再运行 `python3 scripts/lint_rules.py --report` 查看当前代码。GitHub 在推送和拉取请求上执行两项检查。 [规则定义](CLAUDE.md#rule-enforcement--规则执行表)
+- 仓库有六条源码 lint 规则（R1–R6），分别检查平台相关文案、带有效期的忽略注释、函数返回元组的长度、规则文档的一致性、后端全 AST 强连通分量（SCC）上限棘轮（R5），以及禁止非原子裸写 JSON（零豁免）和工作台任务列表过滤 `_` 内部键（R6）。可运行 `python3 -m unittest backend.test_lint_rules` 测试检测器，再运行 `python3 scripts/lint_rules.py --report` 查看当前代码。GitHub 在推送和拉取请求上执行检查。 [规则定义](CLAUDE.md#rule-enforcement--规则执行表)
 
 十组相同任务的单模型和自动协作结果、耗时及复现方式，见[协作基准报告](docs/COLLABORATION_BENCHMARK.md)。
 
@@ -222,7 +228,7 @@ Mac 必须保持开机、唤醒和联网，本机服务也需要运行。Muse �
 - **媒体内容有检查依据**：审查模型接收已校验图片的缩略图、视频三处抽帧及实际时长；记录文件与抽帧指纹。抽帧不代表已验证音轨或全片连续动作，无法核查的要求仍保留为未完成。
 - **成果优先的界面**：右侧仍直接展示最终正文和媒体；验收项、依赖关系和版本可展开查看。缺少必要成果时保留部分内容和明确原因。
 
-每轮初始最多八个步骤、两个并行步骤，可追加一个 Muse 修订步骤，可明确继续两次。普通任务累计二十分钟，含视频任务累计六十分钟，Muse 单次最多观察三十分钟；若最近30秒的同一请求回执确认 Muse 仍在生成且未等待用户，平台在总预算内自动续接一次观察，不再次发送。未知状态、权限确认和用户停止不会自动续接。超时仅结束本地观察，不会重新派发或声称已停止云端创作。自动正文修订每次执行最多一次。当前仍是单机、单后端进程；2.20 的后台守护会恢复服务并续办能够验证安全的工作，未知外部结果仍需检查，尚未提供多机 worker 或跨外部应用的精确一次执行保证。「协作任务」默认进入混合团队自动协作；原有 LangGraph 模板位于「自定义流水线」，与项目群共用资料版本契约，保留各自记录，没有迁移数据库。
+每轮初始最多八个步骤、两个并行步骤，可追加一个 Muse 修订步骤，可明确继续两次。普通任务累计二十分钟，含视频任务累计六十分钟，Muse 单次最多观察三十分钟；若最近30秒的同一请求回执确认 Muse 仍在生成且未等待用户，平台在总预算内自动续接一次观察，不再次发送。未知状态、权限确认和用户停止不会自动续接。超时仅结束本地观察，不会重新派发或声称已停止云端创作。自动正文修订每次执行最多一次。当前仍是单机、单后端进程；2.20 的后台守护会恢复服务并续办能够验证安全的工作，未知外部结果仍需检查，尚未提供多机 worker 或跨外部应用的精确一次执行保证。项目群自动协作统一位于「项目群聊」，「协作任务」保留基于 LangGraph 的自定义分步流水线并提供前往项目群的快捷入口，二者共用资料版本契约并已统一持久化至 `data/modeldesk.sqlite3`（WAL + 外键约束）。
 
 业务对象、数据流和代码边界见 [Harness 架构](docs/HARNESS_ARCHITECTURE.md)。
 
@@ -282,7 +288,7 @@ Muse 回复完成和附件交付分别显示。遇到 `Video not found` 时，�
 | 项目群聊 | 固定成员与职责、统筹模型、@ 指定成员、连续上下文、动态应用成员变更 |
 | 独立代码 Agent | 隔离快照、真实进程输出、停止与中断记录、固定补丁的独立审阅 |
 | 群内审批 | 绑定基准提交与补丁指纹，人工批准后 fast-forward 合入本地项目 |
-| 协作任务 | 默认混合团队自动执行；自定义流水线保留 LangGraph 步骤、检查点和人工审阅 |
+| 协作任务 | 分步自定义流水线（LangGraph 步骤、检查点与人工审阅），并提供快捷入口前往项目群自动协作 |
 | 单项协作 | 并排聊天、LLM Council、接力群聊、CAMEL、Workforce、CrewAI 与 Flow |
 | 项目资源 | 提示词、角色模板、知识、记忆、工具和 MCP 连接 |
 | 原生 SDK 工作室 | 在明确审查源码后运行 CAMEL / CrewAI Python 脚本 |
@@ -340,18 +346,32 @@ npm --prefix frontend run dev -- --host 127.0.0.1 --port 5173
 ## 验证、打包与已知限制
 
 ```bash
-# 后端、前端组件与状态、lint、桌面策略
+# 源码架构与安全门禁（R1–R6）、核心存储与性能不变量审计
+.venv/bin/python scripts/lint_rules.py --report
+.venv/bin/python scripts/verify_deep_invariants.py
+
+# 后端全量测试、前端单元测试与 lint、桌面策略测试
+.venv/bin/python -m unittest discover -s backend -p "test_*.py"
+npm --prefix frontend test && npm --prefix frontend run lint
+npm --prefix desktop test
+
+# 浏览器真实交互、飞书跨窗口冲突与深层不变量校验
+PLAYWRIGHT_MODULE="$(.venv/bin/python -c 'from pathlib import Path; import playwright; print((Path(playwright.__file__).parent / "driver/package/index.mjs").as_uri())')"
+PLAYWRIGHT_MODULE="$PLAYWRIGHT_MODULE" node frontend/tests/browser/check-deep-falsifiers.mjs
+.venv/bin/python frontend/tests/browser/check-feishu-save.py
+
+# 后端、前端组件与状态、lint、桌面策略汇总校验
 .venv/bin/python scripts/verify_modeldesk.py
 
 # 合成资料的真实跨框架验收：需要已有服务、框架环境与模型登录
 .venv/bin/python scripts/verify_harness.py
 .venv/bin/python scripts/verify_project_teams.py
 
-# 重建生产页面、实际 macOS 应用并校验签名
+# 重建生产页面、实际 macOS 应用并校验签名（验收回执输出至 llm-tools/releases/packaging-validation.json）
 .venv/bin/python scripts/package_modeldesk.py
 ```
 
-应用包输出到相邻目录 `llm-tools/releases/ModelDesk.app`，使用本机 ad-hoc 签名，未经 Apple 公证。凭据、用户项目资料、运行记录、缓存和生成的应用包不进入 Git；自动检查使用隔离测试数据。
+应用包输出到相邻目录 `llm-tools/releases/ModelDesk.app`（同时将 `packaging-validation.json` 写入 `llm-tools/releases/`，不污染 `data/`），使用本机 ad-hoc 签名，未经 Apple 公证。凭据、用户项目资料、运行记录、缓存和生成的应用包不进入 Git；自动检查使用隔离测试数据。
 
 2.8 的现场验收已验证 GPT / Gemini 讨论后的完整文章与实际下载、统筹模型自动派发 Codex 写文件与 Bash 测试，以及 Muse 新会话的实际送达、回复读取和最终整理。2.9 实测完成了 Gemini 两张配图文章、OpenAI 单张配图文章，以及正文、真实 Gemini 图片和 Muse 原生视频的混合成果；混合任务的 Muse 执行、媒体下载校验、最终组合与 ZIP 链路通过，最终无缺失项。文件校验与完整状态不等于图片创意细节、视频内容或文章事实已经审核。当前限制包括：
 
